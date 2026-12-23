@@ -392,7 +392,11 @@ impl McpState {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let (jpeg, meta) = rt.video.grab_jpeg_with_grid(quality, max_size, draw_grid)?;
+            let (jpeg, meta) = if include_img {
+                rt.video.grab_jpeg_with_grid(quality, max_size, draw_grid)?
+            } else {
+                (Vec::new(), rt.video.meta())
+            };
             let ui_tree = if include_ui {
                 rt.ui_dump(max_nodes, 25).await?
             } else {
@@ -628,7 +632,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "1.0.0" }
+                    "serverInfo": { "name": "droidagent", "version": "1.0.1" }
                 }
             }),
             "tools/list" => json!({

@@ -54,3 +54,4 @@ DROIDAGENT_SW_DECODE=1 ./target/release/droidagent mirror
 8. **Transparent `egui` hygiene:** Keep `clear_color -> [0.0; 4]`, `.show_separator_line(false)` on panels, `gl.blend_func_separate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)`, and never use `Color32::from_rgba_premultiplied(255, 255, 255, low_alpha)`.
 9. **Linux CI builds:** Keep `features = ["default_fonts", "glow", "x11", "wayland"]` on `eframe` in `Cargo.toml`.
 10. **Commit privacy & DEX sync:** Never commit device serials, local absolute paths, or usernames. Whenever editing `server/src/**`, rebuild and commit `assets/droidagent-server.jar`.
+11. **MCP `stdio` isolation:** Every `Command::new` (`adb`, browser spawns) MUST set `.stdin(Stdio::null())` (plus `"-n"` on `adb shell` for `app_process`) so child processes never steal JSON-RPC requests from `droidagent mcp`'s `stdin` or corrupt `stdout`.

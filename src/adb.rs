@@ -76,6 +76,7 @@ pub fn find_adb() -> Result<PathBuf> {
 pub fn list_devices(adb: &Path) -> Result<Vec<DeviceEntry>> {
     let out = Command::new(adb)
         .args(["devices", "-l"])
+        .stdin(Stdio::null())
         .output()
         .context("failed to run adb devices -l")?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -167,6 +168,7 @@ impl ServerSession {
         // Clean up any orphaned previous droidagent server so UiAutomation slot is free
         let _ = Command::new(&adb)
             .args(["-s", &serial, "shell", "pkill -f dev.droidagent.Main 2>/dev/null || true"])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -179,6 +181,7 @@ impl ServerSession {
             .args(["-s", &serial, "push"])
             .arg(&tmp_jar)
             .arg(REMOTE_JAR_PATH)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
@@ -205,6 +208,7 @@ impl ServerSession {
                 "-s",
                 &serial,
                 "shell",
+                "-n",
                 &format!("CLASSPATH={REMOTE_JAR_PATH}"),
                 "app_process",
                 "/",
@@ -216,6 +220,7 @@ impl ServerSession {
                 &format!("--bit-rate={bit_rate}"),
                 &format!("--max-fps={max_fps}"),
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -282,6 +287,7 @@ impl ServerSession {
                     &format!("tcp:{port}"),
                     &format!("localabstract:{sock}"),
                 ])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .output()?;
@@ -320,6 +326,7 @@ impl ServerSession {
                 "android.intent.category.LAUNCHER",
                 "1",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -333,6 +340,7 @@ impl Drop for ServerSession {
         for port in [self.video_port, self.ctrl_port] {
             let _ = Command::new(&self.adb)
                 .args(["-s", &self.serial, "forward", "--remove", &format!("tcp:{port}")])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();

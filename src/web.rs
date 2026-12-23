@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
@@ -274,7 +274,10 @@ pub fn launch_desktop_window(url: &str, width: u32, height: u32, browser_tab: bo
                 .arg("--no-default-browser-check")
                 .arg("--disable-sync")
                 .arg("--disable-translate")
-                .arg("--disable-features=Translate,TranslateUI,msEdgeTranslate,EdgeTranslate");
+                .arg("--disable-features=Translate,TranslateUI,msEdgeTranslate,EdgeTranslate")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
             if cmd.spawn().is_ok() {
                 return true;
             }
@@ -333,14 +336,32 @@ fn find_chromium_browsers() -> Vec<PathBuf> {
 fn open_default_browser(url: &str) -> bool {
     #[cfg(windows)]
     {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn().is_ok()
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(url).spawn().is_ok()
+        Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open").arg(url).spawn().is_ok()
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
 }

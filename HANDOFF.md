@@ -362,6 +362,10 @@ Every item below was hit and fixed on real hardware. **Read before modifying vid
     - Thin text glyphs cover only 3–8% of a node's bounding box, so naive mean/25th-percentile sampling measures the background twice.
     - **Invariant:** Keep the median-background vs. furthest-2%-tail luminance calculation in `estimate_box_contrast` (`src/diagnostics.rs`).
 
+11. **MCP `stdin` Theft by Inherited Child Processes:**
+    - `droidagent mcp` speaks JSON-RPC 2.0 over `stdin`/`stdout`. If `adb shell app_process` (or any `adb`/browser child) inherits `stdin`, `adb shell` reads from the pipe and silently swallows subsequent MCP requests!
+    - **Invariant:** Every `Command::new(...)` in `src/adb.rs`, `src/diagnostics.rs`, and `src/web.rs` MUST set `.stdin(Stdio::null())` (and pass `"-n"` to `adb shell` for long-lived `app_process`), and fire-and-forget spawns must also set `.stdout(Stdio::null()).stderr(Stdio::null())`.
+
 ---
 
 ## 9. Fork & Extension Cookbooks

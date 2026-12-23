@@ -200,6 +200,7 @@ fi"#
 
     let raw = Command::new(adb)
         .args(["-s", serial, "shell", &script])
+        .stdin(std::process::Stdio::null())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
