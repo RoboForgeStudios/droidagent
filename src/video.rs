@@ -1,0 +1,431 @@
+use anyhow::{anyhow, Result};
+use bytes::{BufMut, Bytes, BytesMut};
+use jpeg_encoder::{ColorType, Encoder};
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, watch};
+
+pub const PKT_SESSION: u8 = 0x01;
+pub const PKT_FRAME: u8 = 0x02;
+pub const FLAG_CONFIG: u8 = 1;
+pub const FLAG_KEYFRAME: u8 = 2;
+
+const RING_MAX_SECONDS: u64 = 30;
+const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
+const DIFF_SIZE: usize = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VideoMeta {
+    pub enc_width: u32,
+    pub enc_height: u32,
+    pub device_width: u32,
+    pub device_height: u32,
+    pub frame_id: u64,
+    pub changed_ratio: f32,
+    pub fps: f32,
+    pub bitrate_kbps: u32,
+}
+
+#[derive(Clone)]
+struct RingPacket {
+    ts: Instant,
+    is_key: bool,
+    data: Bytes,
+}
+
+struct LatestDecoded {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+    frame_id: u64,
+    changed_ratio: f32,
+    last_change_at: Instant,
+}
+
+struct StreamCache {
+    session_packet: Option<Bytes>,
+    sps_pps_packet: Option<Bytes>,
+    sps_pps_raw: Vec<u8>,
+    latest_gop: Vec<Bytes>,
+    ring: VecDeque<RingPacket>,
+    ring_bytes: usize,
+    meta: VideoMeta,
+}
+
+pub struct VideoHub {
+    cache: Arc<Mutex<StreamCache>>,
+    decoded: Arc<Mutex<Option<LatestDecoded>>>,
+    ws_tx: broadcast::Sender<Bytes>,
+    frame_notify: watch::Sender<u64>,
+}
+
+impl VideoHub {
+    pub fn start(video_port: u16, init_w: u32, init_h: u32) -> Arc<Self> {
+        let (ws_tx, _) = broadcast::channel::<Bytes>(128);
+        let (frame_notify, _) = watch::channel::<u64>(0);
+
+        let cache = Arc::new(Mutex::new(StreamCache {
+            session_packet: None,
+            sps_pps_packet: None,
+            sps_pps_raw: Vec::new(),
+            latest_gop: Vec::new(),
+            ring: VecDeque::new(),
+            ring_bytes: 0,
+            meta: VideoMeta {
+                enc_width: init_w,
+                enc_height: init_h,
+                device_width: init_w,
+                device_height: init_h,
+                frame_id: 0,
+                changed_ratio: 1.0,
+                fps: 0.0,
+                bitrate_kbps: 0,
+            },
+        }));
+        let decoded: Arc<Mutex<Option<LatestDecoded>>> = Arc::new(Mutex::new(None));
+
+        // Dedicated OpenH264 decode thread (never blocks 60 FPS WebSocket fanout!)
+        let (dec_tx, dec_rx) = std::sync::mpsc::channel::<(u8, Bytes)>();
+        {
+            let decoded_ref = decoded.clone();
+            let cache_ref = cache.clone();
+            let notify = frame_notify.clone();
+            std::thread::spawn(move || {
+                let mut decoder = match Decoder::new() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("OpenH264 decoder init failed: {e:?}");
+                        return;
+                    }
+                };
+                let mut prev_luma: Option<Vec<u8>> = None;
+                let mut frame_id: u64 = 0;
+
+                while let Ok((_flags, nal)) = dec_rx.recv() {
+                    if let Ok(Some(yuv)) = decoder.decode(&nal) {
+                        let (w, h) = yuv.dimensions();
+                        if w == 0 || h == 0 {
+                            continue;
+                        }
+                        // Compute fast 64x64 luma diff directly from Y plane
+                        let y_plane = yuv.y();
+                        let y_stride = yuv.strides().0;
+                        let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
+                        let mut diff_px = 0usize;
+                        for dy in 0..DIFF_SIZE {
+                            let sy = dy * h / DIFF_SIZE;
+                            let row_off = sy * y_stride;
+                            for dx in 0..DIFF_SIZE {
+                                let sx = dx * w / DIFF_SIZE;
+                                let val = y_plane[row_off + sx];
+                                let idx = dy * DIFF_SIZE + dx;
+                                small[idx] = val;
+                                if let Some(ref prev) = prev_luma {
+                                    if (prev[idx] as i16 - val as i16).abs() > 12 {
+                                        diff_px += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let ratio = if prev_luma.is_some() {
+                            diff_px as f32 / (DIFF_SIZE * DIFF_SIZE) as f32
+                        } else {
+                            1.0
+                        };
+                        prev_luma = Some(small);
+                        frame_id += 1;
+
+                        let mut rgb = vec![0u8; w * h * 3];
+                        yuv.write_rgb8(&mut rgb);
+
+                        let now = Instant::now();
+                        {
+                            let mut d = decoded_ref.lock().unwrap();
+                            let last_change = if ratio >= 0.008 {
+                                now
+                            } else {
+                                d.as_ref().map(|x| x.last_change_at).unwrap_or(now)
+                            };
+                            *d = Some(LatestDecoded {
+                                width: w,
+                                height: h,
+                                rgb,
+                                frame_id,
+                                changed_ratio: ratio,
+                                last_change_at: last_change,
+                            });
+                        }
+                        {
+                            let mut c = cache_ref.lock().unwrap();
+                            c.meta.frame_id = frame_id;
+                            c.meta.changed_ratio = ratio;
+                        }
+                        let _ = notify.send(frame_id);
+                    }
+                }
+            });
+        }
+
+        let hub = Arc::new(Self {
+            cache: cache.clone(),
+            decoded,
+            ws_tx: ws_tx.clone(),
+            frame_notify,
+        });
+
+        // Async reader task for dual-socket H.264 stream
+        tokio::spawn(async move {
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", video_port)).await {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        break s;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                }
+            };
+
+            let mut stat_start = Instant::now();
+            let mut stat_frames: u32 = 0;
+            let mut stat_bytes: usize = 0;
+
+            loop {
+                let ptype = match stream.read_u8().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+
+                if ptype == PKT_SESSION {
+                    let mut hdr = [0u8; 16];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let enc_w = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    let enc_h = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+                    let dev_w = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+                    let dev_h = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+
+                    let mut pkt = BytesMut::with_capacity(17);
+                    pkt.put_u8(PKT_SESSION);
+                    pkt.put_slice(&hdr);
+                    let frozen = pkt.freeze();
+
+                    {
+                        let mut c = cache.lock().unwrap();
+                        c.meta.enc_width = enc_w;
+                        c.meta.enc_height = enc_h;
+                        c.meta.device_width = dev_w;
+                        c.meta.device_height = dev_h;
+                        c.session_packet = Some(frozen.clone());
+                        c.sps_pps_packet = None;
+                        c.latest_gop.clear();
+                    }
+                    let _ = ws_tx.send(frozen);
+                } else if ptype == PKT_FRAME {
+                    let mut fhdr = [0u8; 13];
+                    if stream.read_exact(&mut fhdr).await.is_err() {
+                        break;
+                    }
+                    let flags = fhdr[0];
+                    let len = u32::from_be_bytes([fhdr[9], fhdr[10], fhdr[11], fhdr[12]]) as usize;
+                    if len > 16 * 1024 * 1024 {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+
+                    let mut ws_pkt = BytesMut::with_capacity(14 + len);
+                    ws_pkt.put_u8(PKT_FRAME);
+                    ws_pkt.put_slice(&fhdr);
+                    ws_pkt.put_slice(&payload);
+                    let ws_bytes = ws_pkt.freeze();
+                    let raw_bytes = Bytes::from(payload);
+
+                    // 1. ZERO-DELAY broadcast to 60 FPS GPU WebCodecs clients!
+                    let _ = ws_tx.send(ws_bytes.clone());
+
+                    // 2. Feed background OpenH264 decoder for sub-10ms AI frames
+                    let _ = dec_tx.send((flags, raw_bytes.clone()));
+
+                    // 3. Update SPS/PPS, latest GOP, 30s RAM ring buffer & telemetry
+                    stat_frames += 1;
+                    stat_bytes += len;
+                    let now = Instant::now();
+                    let mut c = cache.lock().unwrap();
+                    if (flags & FLAG_CONFIG) != 0 {
+                        c.sps_pps_packet = Some(ws_bytes);
+                        c.sps_pps_raw = raw_bytes.to_vec();
+                    } else {
+                        if (flags & FLAG_KEYFRAME) != 0 {
+                            c.latest_gop.clear();
+                        }
+                        if c.latest_gop.len() < 180 {
+                            c.latest_gop.push(ws_bytes);
+                        }
+                        c.ring_bytes += raw_bytes.len();
+                        c.ring.push_back(RingPacket {
+                            ts: now,
+                            is_key: (flags & FLAG_KEYFRAME) != 0,
+                            data: raw_bytes,
+                        });
+                        let cutoff = now - Duration::from_secs(RING_MAX_SECONDS);
+                        while c.ring_bytes > RING_MAX_BYTES
+                            || c.ring.front().map(|p| p.ts < cutoff).unwrap_or(false)
+                        {
+                            if let Some(old) = c.ring.pop_front() {
+                                c.ring_bytes = c.ring_bytes.saturating_sub(old.data.len());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    let dt = now.duration_since(stat_start).as_secs_f32();
+                    if dt >= 0.5 {
+                        c.meta.fps = (stat_frames as f32 / dt * 10.0).round() / 10.0;
+                        c.meta.bitrate_kbps = ((stat_bytes as f32 * 8.0) / dt / 1000.0) as u32;
+                        stat_start = now;
+                        stat_frames = 0;
+                        stat_bytes = 0;
+                    }
+                }
+            }
+        });
+
+        hub
+    }
+
+    pub fn subscribe(&self) -> (Vec<Bytes>, broadcast::Receiver<Bytes>) {
+        let rx = self.ws_tx.subscribe();
+        let c = self.cache.lock().unwrap();
+        let mut init = Vec::new();
+        if let Some(ref s) = c.session_packet {
+            init.push(s.clone());
+        }
+        if let Some(ref cfg) = c.sps_pps_packet {
+            init.push(cfg.clone());
+        }
+        for p in &c.latest_gop {
+            init.push(p.clone());
+        }
+        (init, rx)
+    }
+
+    pub fn meta(&self) -> VideoMeta {
+        self.cache.lock().unwrap().meta.clone()
+    }
+
+    pub async fn wait_first_frame(&self, timeout: Duration) -> bool {
+        let mut rx = self.frame_notify.subscribe();
+        if *rx.borrow() > 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, rx.changed()).await.is_ok()
+    }
+
+    pub async fn wait_stable(&self, quiet_ms: u64, timeout_ms: u64) -> (bool, u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let quiet = Duration::from_millis(quiet_ms);
+        while Instant::now() < deadline {
+            if let Some(ref d) = *self.decoded.lock().unwrap() {
+                if d.last_change_at.elapsed() >= quiet {
+                    return (true, d.frame_id);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let fid = self
+            .decoded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.frame_id)
+            .unwrap_or(0);
+        (false, fid)
+    }
+
+    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~5-10ms, zero device round-trip!).
+    pub fn grab_jpeg(&self, quality: u8, max_size: u32) -> Result<(Vec<u8>, VideoMeta)> {
+        let (w, h, rgb, fid, ratio) = {
+            let guard = self.decoded.lock().unwrap();
+            let d = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("No decoded video frame available yet"))?;
+            (d.width, d.height, d.rgb.clone(), d.frame_id, d.changed_ratio)
+        };
+
+        let (out_w, out_h, out_rgb) = if max_size > 0 && (w.max(h) as u32) > max_size {
+            let scale = max_size as f32 / (w.max(h) as f32);
+            let nw = ((w as f32 * scale).round() as usize).max(2);
+            let nh = ((h as f32 * scale).round() as usize).max(2);
+            let mut resized = vec![0u8; nw * nh * 3];
+            for y in 0..nh {
+                let sy = y * h / nh;
+                for x in 0..nw {
+                    let sx = x * w / nw;
+                    let src = (sy * w + sx) * 3;
+                    let dst = (y * nw + x) * 3;
+                    resized[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+                }
+            }
+            (nw, nh, resized)
+        } else {
+            (w, h, rgb)
+        };
+
+        let mut jpeg = Vec::with_capacity(65536);
+        let encoder = Encoder::new(&mut jpeg, quality.clamp(15, 95));
+        encoder
+            .encode(&out_rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+            .map_err(|e| anyhow!("JPEG encode failed: {e}"))?;
+
+        let mut meta = self.meta();
+        meta.frame_id = fid;
+        meta.changed_ratio = ratio;
+        Ok((jpeg, meta))
+    }
+
+    /// Dump last `seconds` of keyframe-aligned Annex-B H.264 straight from RAM (< 1 ms!).
+    pub fn export_clip_h264(&self, seconds: u64) -> Result<Vec<u8>> {
+        let c = self.cache.lock().unwrap();
+        let cutoff = Instant::now() - Duration::from_secs(seconds.clamp(1, RING_MAX_SECONDS));
+        let mut out = Vec::with_capacity(c.ring_bytes.min(8 * 1024 * 1024));
+        if !c.sps_pps_raw.is_empty() {
+            out.extend_from_slice(&c.sps_pps_raw);
+        }
+        let mut started = false;
+        for pkt in &c.ring {
+            if !started {
+                if pkt.ts >= cutoff && pkt.is_key {
+                    started = true;
+                } else {
+                    continue;
+                }
+            }
+            out.extend_from_slice(&pkt.data);
+        }
+        // Fallback: start from first keyframe in buffer if window had no keyframe
+        if !started {
+            for pkt in &c.ring {
+                if !started && pkt.is_key {
+                    started = true;
+                }
+                if started {
+                    out.extend_from_slice(&pkt.data);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(anyhow!("Ring buffer is empty"));
+        }
+        Ok(out)
+    }
+}

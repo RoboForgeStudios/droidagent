@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>droidagent</title>
+<style>
+  :root {
+    --bg: #090b0f;
+    --surface: #11151d;
+    --surface-2: #171d28;
+    --border: rgba(255,255,255,0.08);
+    --border-hi: rgba(0,229,255,0.45);
+    --text: #eef2f7;
+    --muted: #7f8ca0;
+    --cyan: #00e5ff;
+    --green: #00e676;
+    --amber: #ffb300;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app {
+    display: flex; height: 100vh; width: 100vw;
+  }
+  /* Stage: pure phone view — zero letterboxing! */
+  .stage {
+    flex: 1; min-width: 0; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative; background: radial-gradient(circle at 50% 35%, #121826 0%, #090b0f 75%);
+    padding: 8px;
+  }
+  .topbar {
+    position: absolute; top: 10px; left: 12px; right: 12px; z-index: 20;
+    display: flex; align-items: center; gap: 8px; pointer-events: none;
+  }
+  .topbar > * { pointer-events: auto; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: rgba(15, 19, 27, 0.84); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 5px 11px; font-size: 12px; font-weight: 500;
+    box-shadow: 0 6px 20px rgba(0,0,0,.35);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.paused { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .dot.offline { background: #ff5252; box-shadow: none; }
+  .stat { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11.5px; }
+  .spacer { flex: 1; }
+  .icon-btn {
+    background: rgba(15, 19, 27, 0.84); backdrop-filter: blur(12px);
+    color: var(--text); border: 1px solid var(--border); border-radius: 9px;
+    padding: 6px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .icon-btn:hover { border-color: var(--border-hi); background: #182030; }
+  .icon-btn.active { border-color: var(--cyan); color: var(--cyan); background: rgba(0,229,255,0.1); }
+  .icon-btn.warn { border-color: rgba(255,179,0,0.45); color: #ffd54f; background: rgba(255,179,0,0.1); }
+
+  /* Phone viewport fits exact stream aspect ratio with ZERO black bars */
+  .phone-frame {
+    position: relative;
+    display: inline-flex; align-items: center; justify-content: center;
+    max-width: calc(100% - 12px);
+    max-height: calc(100vh - 58px);
+    margin-top: 34px;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #000;
+    border: 1.5px solid rgba(255,255,255,0.12);
+    box-shadow: 0 24px 64px rgba(0,0,0,0.7), 0 0 0 1px rgba(0,0,0,0.8);
+    transition: border-color .2s;
+  }
+  .phone-frame.paused { border-color: var(--amber); box-shadow: 0 24px 64px rgba(0,0,0,0.7), 0 0 18px rgba(255,179,0,0.22); }
+  #videoCanvas {
+    display: block;
+    max-width: 100%;
+    max-height: calc(100vh - 62px);
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    user-select: none;
+  }
+  #hudCanvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    cursor: default; touch-action: none;
+  }
+  #hudCanvas.xray { cursor: crosshair; }
+
+  /* Collapsible AI Studio Drawer */
+  .drawer {
+    width: 340px; height: 100%; background: var(--surface);
+    border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 12px; gap: 10px;
+    transition: width .18s ease, padding .18s ease, opacity .15s;
+    overflow: hidden;
+  }
+  .drawer.collapsed { width: 0; padding: 0; border-left: none; opacity: 0; pointer-events: none; }
+  .card {
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 11px; padding: 10px 11px;
+  }
+  .card-title {
+    font-size: 11px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: .7px; color: var(--muted); margin: 0 0 8px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    background: #1f2736; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    transition: border-color .12s, background .12s;
+  }
+  .btn:hover { border-color: var(--border-hi); background: #263144; }
+  .btn.accent { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.45); color: var(--cyan); }
+  .input-row { display: flex; gap: 6px; margin-top: 8px; }
+  input[type=text] {
+    flex: 1; min-width: 0; background: #0c1017; color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; font-size: 12.5px;
+    outline: none;
+  }
+  input[type=text]:focus { border-color: var(--cyan); }
+  .inspector {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.45; color: #c7d4e5;
+    background: #0c1017; border-radius: 8px; padding: 8px; min-height: 68px;
+    word-break: break-word;
+  }
+  .badge-warn {
+    background: rgba(255,179,0,0.12); border: 1px solid rgba(255,179,0,0.35);
+    color: #ffd54f; border-radius: 9px; padding: 8px 10px; font-size: 11.5px;
+    line-height: 1.4; display: none;
+  }
+  .timeline {
+    flex: 1; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11.5px;
+  }
+  .ev { padding: 4px 0; border-bottom: 1px solid rgba(255,255,255,0.05); color: #cfd9e6; }
+  .ev .ts { color: var(--muted); margin-right: 6px; }
+  .ev .tag { color: var(--cyan); font-weight: 600; margin-right: 5px; }
+  .toast {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    background: rgba(17,21,29,0.94); border: 1px solid var(--cyan); color: var(--text);
+    padding: 7px 14px; border-radius: 999px; font-size: 12px;
+    opacity: 0; pointer-events: none; transition: opacity .18s; z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="app">
+  <section class="stage">
+    <div class="topbar">
+      <div class="pill">
+        <span id="dot" class="dot offline"></span>
+        <span id="stateLabel">Connecting</span>
+        <span class="stat" id="statsLabel"></span>
+      </div>
+      <div class="spacer"></div>
+      <button id="xrayBtn" class="icon-btn" title="UI X-Ray & Compose testTag Inspector (X)">UI X-Ray</button>
+      <button id="pauseBtn" class="icon-btn warn" title="Pause / Resume AI Agent (Space)">Pause</button>
+      <button id="studioBtn" class="icon-btn" title="Toggle AI Studio Drawer (Tab)">Studio</button>
+    </div>
+
+    <div class="phone-frame" id="phoneFrame">
+      <canvas id="videoCanvas" width="1080" height="2340"></canvas>
+      <canvas id="hudCanvas"></canvas>
+    </div>
+  </section>
+
+  <aside class="drawer collapsed" id="drawer">
+    <div class="badge-warn" id="composeBadge"></div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Controls</span>
+        <label style="display:inline-flex;align-items:center;gap:4px;font-weight:400;text-transform:none;cursor:pointer;">
+          <input type="checkbox" id="autoPauseChk" checked /> Auto-pause on click
+        </label>
+      </div>
+      <div class="btn-row">
+        <button class="btn" onclick="sendKey('back')">Back</button>
+        <button class="btn" onclick="sendKey('home')">Home</button>
+        <button class="btn" onclick="sendKey('app_switch')">Recents</button>
+        <button class="btn" onclick="sendKey('power')">Power</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button class="btn accent" onclick="handleDialog('allow')">Allow Dialog</button>
+        <button class="btn" onclick="saveClip()">Save 30s Clip</button>
+        <button class="btn" onclick="saveShot()">Shot</button>
+      </div>
+      <div class="input-row">
+        <input id="textInput" type="text" placeholder="Type & press Enter..." />
+        <button class="btn" onclick="sendText()">Send</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>UI X-Ray Inspector</span>
+        <button class="btn" style="padding:2px 7px;font-size:11px;" onclick="refreshUi()">Refresh</button>
+      </div>
+      <div class="inspector" id="inspectorBox">Enable UI X-Ray and hover any element on the live 60 FPS phone to inspect text, testTag / resource-id & bounds. Click a highlighted element with Alt to copy its MCP selector.</div>
+    </div>
+
+    <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:0;">
+      <div class="card-title"><span>Live Action Timeline</span><span id="pkgLabel" style="text-transform:none;font-weight:400;"></span></div>
+      <div class="timeline" id="timeline"></div>
+    </div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const videoCanvas = document.getElementById('videoCanvas');
+const vctx = videoCanvas.getContext('2d', { alpha: false, desynchronized: true });
+const hudCanvas = document.getElementById('hudCanvas');
+const hctx = hudCanvas.getContext('2d');
+const phoneFrame = document.getElementById('phoneFrame');
+const drawer = document.getElementById('drawer');
+const dotEl = document.getElementById('dot');
+const stateLabel = document.getElementById('stateLabel');
+const statsLabel = document.getElementById('statsLabel');
+const pauseBtn = document.getElementById('pauseBtn');
+const xrayBtn = document.getElementById('xrayBtn');
+const studioBtn = document.getElementById('studioBtn');
+const inspectorBox = document.getElementById('inspectorBox');
+const timelineEl = document.getElementById('timeline');
+const pkgLabel = document.getElementById('pkgLabel');
+const composeBadge = document.getElementById('composeBadge');
+const autoPauseChk = document.getElementById('autoPauseChk');
+const toastEl = document.getElementById('toast');
+
+let encW = 1080, encH = 2340, devW = 1080, devH = 2340;
+let paused = false, xrayOn = false, dragging = false;
+let uiNodes = [], hoveredNode = null, marks = [], timeline = [];
+let configNal = null, decoder = null, waitingForKey = true;
+let renderedFrames = 0, fpsDisplay = 0, lastFpsTs = performance.now();
+let ctrlWs = null, videoWs = null;
+
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastEl._t);
+  toastEl._t = setTimeout(() => toastEl.classList.remove('show'), 1800);
+}
+
+// --- Extract exact avc1.XXYYZZ codec string from Annex-B SPS ---
+function parseAvcCodec(buf) {
+  for (let i = 0; i < buf.length - 7; i++) {
+    let sc = 0;
+    if (buf[i] === 0 && buf[i+1] === 0 && buf[i+2] === 1) sc = 3;
+    else if (buf[i] === 0 && buf[i+1] === 0 && buf[i+2] === 0 && buf[i+3] === 1) sc = 4;
+    if (sc > 0 && (buf[i + sc] & 0x1f) === 7) {
+      const p = buf[i + sc + 1].toString(16).padStart(2, '0');
+      const c = buf[i + sc + 2].toString(16).padStart(2, '0');
+      const l = buf[i + sc + 3].toString(16).padStart(2, '0');
+      return `avc1.${p}${c}${l}`;
+    }
+  }
+  return 'avc1.42802a';
+}
+
+function concatBytes(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function syncHudCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const r = videoCanvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width * dpr));
+  const h = Math.max(1, Math.round(r.height * dpr));
+  if (hudCanvas.width !== w || hudCanvas.height !== h) {
+    hudCanvas.width = w;
+    hudCanvas.height = h;
+  }
+}
+new ResizeObserver(syncHudCanvas).observe(videoCanvas);
+
+function initDecoder(codecStr) {
+  if (decoder) {
+    try { decoder.close(); } catch {}
+  }
+  waitingForKey = true;
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      if (videoCanvas.width !== frame.displayWidth || videoCanvas.height !== frame.displayHeight) {
+        videoCanvas.width = frame.displayWidth;
+        videoCanvas.height = frame.displayHeight;
+        syncHudCanvas();
+      }
+      vctx.drawImage(frame, 0, 0, videoCanvas.width, videoCanvas.height);
+      frame.close();
+      renderedFrames++;
+      const now = performance.now();
+      if (now - lastFpsTs >= 600) {
+        fpsDisplay = Math.round(renderedFrames * 1000 / (now - lastFpsTs));
+        renderedFrames = 0;
+        lastFpsTs = now;
+        updateHeader();
+      }
+    },
+    error: (err) => {
+      console.error('WebCodecs error:', err);
+      waitingForKey = true;
+      if (ctrlWs && ctrlWs.readyState === 1) {
+        ctrlWs.send(JSON.stringify({ type: 'keyframe' }));
+      }
+    }
+  });
+  decoder.configure({
+    codec: codecStr,
+    hardwareAcceleration: 'prefer-hardware',
+    optimizeForLatency: true,
+  });
+}
+
+function connectVideo() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  videoWs = new WebSocket(`${proto}//${location.host}/ws/video`);
+  videoWs.binaryType = 'arraybuffer';
+  videoWs.onopen = () => {
+    dotEl.classList.remove('offline');
+    updateHeader();
+  };
+  videoWs.onmessage = (ev) => {
+    const view = new DataView(ev.data);
+    const bytes = new Uint8Array(ev.data);
+    const ptype = view.getUint8(0);
+
+    if (ptype === 0x01 && bytes.length >= 17) {
+      encW = view.getUint32(1, false);
+      encH = view.getUint32(5, false);
+      devW = view.getUint32(9, false);
+      devH = view.getUint32(13, false);
+      videoCanvas.width = encW;
+      videoCanvas.height = encH;
+      configNal = null;
+      waitingForKey = true;
+      syncHudCanvas();
+      updateHeader();
+      return;
+    }
+
+    if (ptype === 0x02 && bytes.length >= 14) {
+      const flags = view.getUint8(1);
+      const ptsUs = Number(view.getBigInt64(2, false));
+      const payload = bytes.subarray(14);
+      const isCfg = (flags & 1) !== 0;
+      const isKey = (flags & 2) !== 0;
+
+      if (isCfg) {
+        configNal = new Uint8Array(payload);
+        initDecoder(parseAvcCodec(configNal));
+        return;
+      }
+      if (!decoder || decoder.state !== 'configured') return;
+      if (waitingForKey) {
+        if (!isKey) return;
+        waitingForKey = false;
+      }
+      // Drop non-key frames only if decoder queue builds up (keeps ultra-low latency!)
+      if (!isKey && decoder.decodeQueueSize > 3) return;
+      const chunkData = (isKey && configNal) ? concatBytes(configNal, payload) : payload;
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: ptsUs,
+          data: chunkData,
+        }));
+      } catch (e) {
+        waitingForKey = true;
+      }
+    }
+  };
+  videoWs.onclose = () => {
+    dotEl.classList.add('offline');
+    stateLabel.textContent = 'Reconnecting...';
+    setTimeout(connectVideo, 800);
+  };
+}
+
+function connectCtrl() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ctrlWs = new WebSocket(`${proto}//${location.host}/ws/ctrl`);
+  ctrlWs.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      timeline.push(msg);
+      if (timeline.length > 60) timeline.shift();
+      if (msg.kind === 'paused') { paused = true; updateHeader(); }
+      else if (msg.kind === 'resumed') { paused = false; updateHeader(); }
+      else if (msg.kind === 'tap' && msg.data && msg.data.x != null) {
+        marks.push({ type: 'tap', x: msg.data.x, y: msg.data.y, label: msg.data.label || '', source: msg.data.source || 'agent', ts: performance.now() });
+      } else if (msg.kind === 'swipe' && msg.data && msg.data.x1 != null) {
+        marks.push({ type: 'swipe', x1: msg.data.x1, y1: msg.data.y1, x2: msg.data.x2, y2: msg.data.y2, source: msg.data.source || 'agent', ts: performance.now() });
+      }
+      renderTimeline();
+    } catch {}
+  };
+  ctrlWs.onclose = () => setTimeout(connectCtrl, 800);
+}
+
+function updateHeader() {
+  dotEl.classList.toggle('paused', paused);
+  phoneFrame.classList.toggle('paused', paused);
+  stateLabel.textContent = paused ? 'PAUSED' : 'LIVE';
+  statsLabel.textContent = `${devW}×${devH} · ${fpsDisplay} fps`;
+  pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+  pauseBtn.className = paused ? 'icon-btn active' : 'icon-btn warn';
+}
+
+function toDeviceCoords(e) {
+  const r = hudCanvas.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+  return { x: Math.round(nx * devW), y: Math.round(ny * devH) };
+}
+
+// --- Native scrcpy-level mouse, drag, right-click=Back, wheel=scroll ---
+hudCanvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  sendKey('back');
+});
+
+hudCanvas.addEventListener('pointerdown', (e) => {
+  if (e.button === 1) { e.preventDefault(); sendKey('home'); return; }
+  if (e.button !== 0) return;
+  if (e.altKey && xrayOn && hoveredNode) {
+    const [_, text, desc, rid] = hoveredNode;
+    const sel = rid ? `rid="${rid}"` : (text ? `text="${text}"` : `desc="${desc}"`);
+    navigator.clipboard?.writeText(sel);
+    toast(`Copied selector: ${sel}`);
+    return;
+  }
+  hudCanvas.setPointerCapture(e.pointerId);
+  dragging = true;
+  const pt = toDeviceCoords(e);
+  marks.push({ type: 'tap', x: pt.x, y: pt.y, source: 'human', ts: performance.now() });
+  if (ctrlWs && ctrlWs.readyState === 1) {
+    ctrlWs.send(JSON.stringify({ type: 'touch', action: 'down', x: pt.x, y: pt.y, auto_pause: autoPauseChk.checked }));
+  }
+});
+
+hudCanvas.addEventListener('pointermove', (e) => {
+  const pt = toDeviceCoords(e);
+  if (xrayOn) updateHoverNode(pt.x, pt.y);
+  if (!dragging) return;
+  if (ctrlWs && ctrlWs.readyState === 1) {
+    ctrlWs.send(JSON.stringify({ type: 'touch', action: 'move', x: pt.x, y: pt.y }));
+  }
+});
+
+function finishDrag(e) {
+  if (!dragging) return;
+  dragging = false;
+  const pt = toDeviceCoords(e);
+  if (ctrlWs && ctrlWs.readyState === 1) {
+    ctrlWs.send(JSON.stringify({ type: 'touch', action: 'up', x: pt.x, y: pt.y }));
+  }
+}
+hudCanvas.addEventListener('pointerup', finishDrag);
+hudCanvas.addEventListener('pointercancel', finishDrag);
+
+hudCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const pt = toDeviceCoords(e);
+  if (ctrlWs && ctrlWs.readyState === 1) {
+    ctrlWs.send(JSON.stringify({
+      type: 'scroll', x: pt.x, y: pt.y,
+      h: -Math.sign(e.deltaX), v: -Math.sign(e.deltaY) * 2
+    }));
+  }
+}, { passive: false });
+
+// Keyboard forwarding when not typing in the sidebar input
+window.addEventListener('keydown', (e) => {
+  if (document.activeElement === document.getElementById('textInput')) {
+    if (e.key === 'Enter') sendText();
+    return;
+  }
+  if (e.key === 'Tab') { e.preventDefault(); toggleStudio(); return; }
+  if (e.key === 'Backspace') { e.preventDefault(); sendKey('delete'); return; }
+  if (e.key === 'Enter') { e.preventDefault(); sendKey('enter'); return; }
+  if (e.key === 'Escape') { e.preventDefault(); sendKey('back'); return; }
+  if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (ctrlWs && ctrlWs.readyState === 1) {
+      ctrlWs.send(JSON.stringify({ type: 'text', text: e.key }));
+    }
+  }
+});
+
+function sendKey(key) {
+  if (ctrlWs && ctrlWs.readyState === 1) ctrlWs.send(JSON.stringify({ type: 'key', key }));
+}
+function sendText() {
+  const inp = document.getElementById('textInput');
+  if (!inp.value || !ctrlWs || ctrlWs.readyState !== 1) return;
+  ctrlWs.send(JSON.stringify({ type: 'text', text: inp.value }));
+  inp.value = '';
+}
+async function handleDialog(action) {
+  const r = await (await fetch('/api/dialog', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ action }) })).json();
+  toast(r.detected ? `Handled dialog: ${r.matched_text || action}` : 'No permission dialog detected');
+}
+function saveClip() { window.location.href = '/api/clip.h264'; toast('Exported last 30s H.264 clip from RAM'); }
+function saveShot() { window.open('/api/frame.jpg', '_blank'); }
+
+function toggleStudio() {
+  const open = drawer.classList.toggle('collapsed') === false;
+  studioBtn.classList.toggle('active', open);
+}
+studioBtn.onclick = toggleStudio;
+
+xrayBtn.onclick = async () => {
+  xrayOn = !xrayOn;
+  xrayBtn.classList.toggle('active', xrayOn);
+  hudCanvas.classList.toggle('xray', xrayOn);
+  if (xrayOn) {
+    if (drawer.classList.contains('collapsed')) toggleStudio();
+    await refreshUi();
+  }
+};
+
+pauseBtn.onclick = async () => {
+  await fetch(paused ? '/api/resume' : '/api/pause', { method: 'POST' });
+  paused = !paused;
+  updateHeader();
+};
+
+async function refreshUi() {
+  const r = await (await fetch('/api/ui', { method: 'POST' })).json();
+  if (r.ok && r.ui_tree) {
+    uiNodes = r.ui_tree.nodes || [];
+    pkgLabel.textContent = r.ui_tree.pkg || '';
+    if (r.ui_tree.compose_hint) {
+      composeBadge.style.display = 'block';
+      composeBadge.textContent = r.ui_tree.compose_hint;
+    } else {
+      composeBadge.style.display = 'none';
+    }
+    toast(`UI tree refreshed (${uiNodes.length} nodes)`);
+  }
+}
+
+function updateHoverNode(dx, dy) {
+  let best = null, bestArea = Infinity;
+  for (const n of uiNodes) {
+    const b = n[5];
+    if (!b) continue;
+    if (dx >= b[0] && dx <= b[2] && dy >= b[1] && dy <= b[3]) {
+      const area = (b[2] - b[0]) * (b[3] - b[1]);
+      if (area < bestArea) { bestArea = area; best = n; }
+    }
+  }
+  hoveredNode = best;
+  if (best) {
+    const [idx, text, desc, rid, cls, b, flags] = best;
+    const f = [];
+    if (flags & 1) f.push('clickable');
+    if (flags & 2) f.push('scrollable');
+    if (flags & 4) f.push('editable');
+    inspectorBox.innerHTML =
+      `<b>#${idx} ${cls || 'Node'}</b> ${f.length ? `[${f.join(', ')}]` : ''}<br/>` +
+      (rid ? `<span style="color:#00e676">rid/tag:</span> ${rid}<br/>` : '') +
+      (text ? `<span style="color:#00e5ff">text:</span> ${text}<br/>` : '') +
+      (desc ? `<span style="color:#ffd54f">desc:</span> ${desc}<br/>` : '') +
+      `<span style="color:#7f8ca0">bounds:</span> [${b.join(', ')}]`;
+  }
+}
+
+function renderTimeline() {
+  timelineEl.innerHTML = timeline.slice().reverse().map(ev => {
+    const t = new Date(ev.ts * 1000).toLocaleTimeString();
+    const d = ev.data || {};
+    const detail = ev.kind === 'tap' ? `(${d.x},${d.y}) ${d.label || ''} [${d.source || ''}]`
+      : ev.kind === 'swipe' ? `(${d.x1},${d.y1})→(${d.x2},${d.y2})`
+      : ev.kind === 'launch' ? d.package
+      : ev.kind === 'key' ? String(d.key)
+      : ev.kind === 'dialog' ? `${d.action}: ${d.matched || ''}`
+      : d.reason || d.serial || '';
+    return `<div class="ev"><span class="ts">${t}</span><span class="tag">${ev.kind}</span>${detail}</div>`;
+  }).join('');
+}
+
+// --- 60 FPS Vector Overlay Loop (Ghost Cursor + UI X-Ray) ---
+function drawHud() {
+  const w = hudCanvas.width, h = hudCanvas.height;
+  hctx.clearRect(0, 0, w, h);
+
+  if (xrayOn && uiNodes.length) {
+    const dpr = window.devicePixelRatio || 1;
+    hctx.lineWidth = 1.2 * dpr;
+    for (const n of uiNodes) {
+      const [_, text, desc, rid, cls, b, flags] = n;
+      if (!b) continue;
+      const isHover = n === hoveredNode;
+      const x = b[0] / devW * w, y = b[1] / devH * h;
+      const bw = (b[2] - b[0]) / devW * w, bh = (b[3] - b[1]) / devH * h;
+      const clickable = (flags & 1) !== 0;
+      hctx.strokeStyle = isHover ? '#00e5ff' : (rid ? 'rgba(0,230,118,0.75)' : (clickable ? 'rgba(0,229,255,0.45)' : 'rgba(255,255,255,0.16)'));
+      if (isHover) {
+        hctx.fillStyle = 'rgba(0,229,255,0.14)';
+        hctx.fillRect(x, y, bw, bh);
+        hctx.lineWidth = 2.2 * dpr;
+      } else {
+        hctx.lineWidth = 1.1 * dpr;
+      }
+      hctx.strokeRect(x, y, bw, bh);
+    }
+  }
+
+  const now = performance.now();
+  const dpr = window.devicePixelRatio || 1;
+  marks = marks.filter(m => now - m.ts < 800);
+  for (const m of marks) {
+    const t = (now - m.ts) / 800;
+    const alpha = 1 - t;
+    const col = m.source === 'human' ? `rgba(255,179,0,${alpha})` : `rgba(0,229,255,${alpha})`;
+    hctx.strokeStyle = col;
+    hctx.lineWidth = 2.2 * dpr;
+    if (m.type === 'tap') {
+      const cx = m.x / devW * w, cy = m.y / devH * h;
+      const r = (9 + t * 28) * dpr;
+      hctx.beginPath(); hctx.arc(cx, cy, r, 0, Math.PI * 2); hctx.stroke();
+      hctx.beginPath();
+      hctx.moveTo(cx - r * 0.55, cy); hctx.lineTo(cx + r * 0.55, cy);
+      hctx.moveTo(cx, cy - r * 0.55); hctx.lineTo(cx, cy + r * 0.55);
+      hctx.stroke();
+    } else {
+      const x1 = m.x1 / devW * w, y1 = m.y1 / devH * h;
+      const x2 = m.x2 / devW * w, y2 = m.y2 / devH * h;
+      hctx.beginPath(); hctx.moveTo(x1, y1); hctx.lineTo(x2, y2); hctx.stroke();
+    }
+  }
+  requestAnimationFrame(drawHud);
+}
+requestAnimationFrame(drawHud);
+
+// Initial state hydration
+fetch('/api/state').then(r => r.json()).then(s => {
+  paused = !!s.paused;
+  if (s.video) { devW = s.video.device_width || devW; devH = s.video.device_height || devH; }
+  timeline = s.events || [];
+  renderTimeline();
+  updateHeader();
+}).catch(() => {});
+
+connectVideo();
+connectCtrl();
+</script>
+</body>
+</html>

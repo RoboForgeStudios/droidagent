@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 SRC_DIR = ROOT / "src"
 BUILD_DIR = ROOT / "build"
 CLASSES_DIR = BUILD_DIR / "classes"
-OUT_JAR = ROOT.parent / "droidagent" / "assets" / "droidagent-server.jar"
+OUT_JAR = ROOT.parent / "assets" / "droidagent-server.jar"
 
 
 def find_sdk_root() -> Path:

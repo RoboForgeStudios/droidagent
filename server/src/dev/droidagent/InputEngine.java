@@ -10,19 +10,21 @@ import android.view.MotionEvent;
 
 import java.lang.reflect.Method;
 
-/** Direct InputManager/InputManagerGlobal event injection with displayId routing. */
+/** Direct InputManagerGlobal/InputManager event injection with live pointer drag & wheel scroll. */
 public final class InputEngine {
 
-    private static final int INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH = 2;
+    private static final int INJECT_MODE_ASYNC = 0;
+    private static final int INJECT_MODE_WAIT_FOR_FINISH = 2;
 
     private final Object inputManager;
     private final Method injectMethod;
     private final Method setDisplayIdMethod;
     private final KeyCharacterMap keyCharMap;
 
+    private long activeDownTime = 0;
+
     public InputEngine() throws Exception {
         Object im = null;
-        // Android 14+ moved getInstance() to InputManagerGlobal
         if (Build.VERSION.SDK_INT >= 34) {
             try {
                 Class<?> img = Class.forName("android.hardware.input.InputManagerGlobal");
@@ -44,17 +46,67 @@ public final class InputEngine {
         this.keyCharMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
     }
 
-    public boolean inject(InputEvent event, int displayId) {
+    public boolean inject(InputEvent event, int displayId, int mode) {
         if (setDisplayIdMethod != null && displayId != 0) {
             try {
                 setDisplayIdMethod.invoke(event, displayId);
             } catch (Throwable ignored) {}
         }
         try {
-            Object res = injectMethod.invoke(inputManager, event, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH);
+            Object res = injectMethod.invoke(inputManager, event, mode);
             return Boolean.TRUE.equals(res);
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /** Continuous live touch for scrcpy-level interactive mouse drag/scroll. */
+    public synchronized boolean touchEvent(String action, float x, float y, int displayId) {
+        long now = SystemClock.uptimeMillis();
+        int act;
+        float pressure = 1.0f;
+        if ("down".equals(action)) {
+            activeDownTime = now;
+            act = MotionEvent.ACTION_DOWN;
+        } else if ("move".equals(action)) {
+            if (activeDownTime == 0) activeDownTime = now;
+            act = MotionEvent.ACTION_MOVE;
+        } else {
+            if (activeDownTime == 0) activeDownTime = now;
+            act = MotionEvent.ACTION_UP;
+            pressure = 0.0f;
+        }
+        boolean ok = injectTouch(activeDownTime, now, act, x, y, pressure, displayId, INJECT_MODE_ASYNC);
+        if (act == MotionEvent.ACTION_UP) {
+            activeDownTime = 0;
+        }
+        return ok;
+    }
+
+    public boolean scroll(float x, float y, float hScroll, float vScroll, int displayId) {
+        long now = SystemClock.uptimeMillis();
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+        props[0] = new MotionEvent.PointerProperties();
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+        coords[0] = new MotionEvent.PointerCoords();
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
+        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+
+        MotionEvent ev = MotionEvent.obtain(
+                now, now, MotionEvent.ACTION_SCROLL,
+                1, props, coords,
+                0, 0, 1.0f, 1.0f,
+                0, 0, InputDevice.SOURCE_MOUSE, 0
+        );
+        try {
+            return inject(ev, displayId, INJECT_MODE_ASYNC);
+        } finally {
+            ev.recycle();
         }
     }
 
@@ -64,10 +116,10 @@ public final class InputEngine {
         boolean ok = true;
         for (int i = 0; i < times; i++) {
             long down = SystemClock.uptimeMillis();
-            ok &= injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y, 1.0f, displayId);
+            ok &= injectTouch(down, down, MotionEvent.ACTION_DOWN, x, y, 1.0f, displayId, INJECT_MODE_WAIT_FOR_FINISH);
             SystemClock.sleep(durationMs);
             long up = SystemClock.uptimeMillis();
-            ok &= injectTouch(down, up, MotionEvent.ACTION_UP, x, y, 0.0f, displayId);
+            ok &= injectTouch(down, up, MotionEvent.ACTION_UP, x, y, 0.0f, displayId, INJECT_MODE_WAIT_FOR_FINISH);
             if (i + 1 < times && delayMs > 0) {
                 SystemClock.sleep(delayMs);
             }
@@ -79,7 +131,7 @@ public final class InputEngine {
         if (durationMs < 20) durationMs = 20;
         int steps = Math.max(4, durationMs / 16);
         long down = SystemClock.uptimeMillis();
-        boolean ok = injectTouch(down, down, MotionEvent.ACTION_DOWN, x1, y1, 1.0f, displayId);
+        boolean ok = injectTouch(down, down, MotionEvent.ACTION_DOWN, x1, y1, 1.0f, displayId, INJECT_MODE_WAIT_FOR_FINISH);
         for (int s = 1; s < steps; s++) {
             float t = (float) s / (float) steps;
             float cx = x1 + (x2 - x1) * t;
@@ -87,11 +139,11 @@ public final class InputEngine {
             long target = down + (long) (durationMs * t);
             long wait = target - SystemClock.uptimeMillis();
             if (wait > 0) SystemClock.sleep(wait);
-            ok &= injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 1.0f, displayId);
+            ok &= injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 1.0f, displayId, INJECT_MODE_ASYNC);
         }
         long waitEnd = (down + durationMs) - SystemClock.uptimeMillis();
         if (waitEnd > 0) SystemClock.sleep(waitEnd);
-        ok &= injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0.0f, displayId);
+        ok &= injectTouch(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0.0f, displayId, INJECT_MODE_WAIT_FOR_FINISH);
         return ok;
     }
 
@@ -101,7 +153,8 @@ public final class InputEngine {
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, keycode, 0, metaState,
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        return inject(down, displayId) & inject(up, displayId);
+        return inject(down, displayId, INJECT_MODE_WAIT_FOR_FINISH)
+                & inject(up, displayId, INJECT_MODE_WAIT_FOR_FINISH);
     }
 
     public boolean text(String text, int displayId) {
@@ -112,12 +165,13 @@ public final class InputEngine {
         }
         boolean ok = true;
         for (KeyEvent e : events) {
-            ok &= inject(e, displayId);
+            ok &= inject(e, displayId, INJECT_MODE_WAIT_FOR_FINISH);
         }
         return ok;
     }
 
-    private boolean injectTouch(long downTime, long eventTime, int action, float x, float y, float pressure, int displayId) {
+    private boolean injectTouch(long downTime, long eventTime, int action, float x, float y,
+                                float pressure, int displayId, int mode) {
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
         props[0] = new MotionEvent.PointerProperties();
         props[0].id = 0;
@@ -137,7 +191,7 @@ public final class InputEngine {
                 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
         );
         try {
-            return inject(ev, displayId);
+            return inject(ev, displayId, mode);
         } finally {
             ev.recycle();
         }
