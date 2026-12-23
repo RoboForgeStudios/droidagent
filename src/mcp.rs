@@ -13,6 +13,60 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 fn tools_schema() -> Value {
     json!([
         {
+            "name": "android_diagnose",
+            "description": "FLAGSHIP 1-CALL APP & GAME REVIEW TOOL: returns complete context to review/debug an Android app or game — auto-detects Game/Canvas vs Compose/Views/Flutter, live FPS + gfxinfo Jank/p95 + meminfo PSS/Graphics + thermal, PID-filtered logcat errors/crashes/Choreographer, deterministic UX & WCAG contrast audit, formatted Markdown summary, inline JPEG screenshot (with auto coordinate grid in Game mode!), and optional 2x2 Motion Storyboard.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string", "description": "Optional package override (defaults to foreground app)" },
+                    "include_image": { "type": "boolean", "default": true },
+                    "draw_grid": { "type": "boolean", "description": "Overlay numbered A1..D8 pixel coordinate grid (auto-enabled in Game mode)" },
+                    "include_motion": { "type": "boolean", "default": false, "description": "Also attach a 2x2 timestamped Motion Storyboard (great for games & animations)" },
+                    "motion_interval_ms": { "type": "integer", "default": 320 },
+                    "include_ui": { "type": "boolean", "default": true },
+                    "quality": { "type": "integer", "default": 78 },
+                    "max_size": { "type": "integer", "default": 1080 }
+                }
+            }
+        },
+        {
+            "name": "android_motion_storyboard",
+            "description": "Capture 4 live frames over time and return ONE inline 2x2 timestamped JPEG storyboard — lets AI judge game physics, animations, transitions, flicker, and input responsiveness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "interval_ms": { "type": "integer", "default": 320, "description": "Milliseconds between each of the 4 captured frames (120..1200)" },
+                    "quality": { "type": "integer", "default": 76 },
+                    "tile_max_dim": { "type": "integer", "default": 540 }
+                }
+            }
+        },
+        {
+            "name": "android_logcat",
+            "description": "Fetch recent high-signal logcat entries (crashes, ANR, errors, warnings, Choreographer skipped frames, Unity/Godot/Flutter tags) filtered strictly to the foreground app PID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string", "description": "Optional package override" }
+                }
+            }
+        },
+        {
+            "name": "android_perf_vitals",
+            "description": "Return live frame pacing (gfxinfo jank %, p50/p90/p95/p99 ms, slow UI/GPU), memory (PSS, Java/Native/Graphics MB), thermal state, and stream FPS/bitrate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string", "description": "Optional package override" }
+                }
+            }
+        },
+        {
+            "name": "android_ux_audit",
+            "description": "Run fast deterministic UX & Layout audit: small touch targets (<48dp), WCAG low-contrast text, truncated/clipped text, overlapping clickables, safe-area collisions, blank screen, and Compose testTag coverage.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "android_observe",
             "description": "Capture current Android screen as an INLINE JPEG image decoded directly from the live 60 FPS H.264 stream (~10ms) + warm displayId-isolated compact UI tree.",
             "inputSchema": {
@@ -22,6 +76,7 @@ fn tools_schema() -> Value {
                     "quality": { "type": "integer", "default": 75 },
                     "max_size": { "type": "integer", "default": 1080 },
                     "max_nodes": { "type": "integer", "default": 250 },
+                    "draw_grid": { "type": "boolean", "default": false },
                     "include_ui": { "type": "boolean", "default": true },
                     "include_image": { "type": "boolean", "default": true }
                 }
@@ -242,6 +297,83 @@ impl McpState {
 
         let rt = self.ensure_runtime().await?;
 
+        if name == "android_diagnose" {
+            let pkg = args.get("package").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let include_img = args.get("include_image").and_then(|v| v.as_bool()).unwrap_or(true);
+            let include_ui = args.get("include_ui").and_then(|v| v.as_bool()).unwrap_or(true);
+            let include_motion = args.get("include_motion").and_then(|v| v.as_bool()).unwrap_or(false);
+            let motion_ms = args.get("motion_interval_ms").and_then(|v| v.as_u64()).unwrap_or(320);
+            let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(78) as u8;
+            let max_size = args.get("max_size").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
+
+            let (report, ui_tree) = rt.diagnose(pkg, include_ui).await?;
+            let auto_grid = args
+                .get("draw_grid")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(report.env.mode == crate::diagnostics::AppMode::GameCanvas);
+            let md = crate::diagnostics::format_ai_review_markdown(&report, None, None);
+
+            let mut payload = json!({
+                "markdown_summary": md,
+                "report": report,
+                "grid_overlay": auto_grid,
+            });
+            if include_ui && report.env.mode != crate::diagnostics::AppMode::GameCanvas {
+                payload["ui_tree"] = ui_tree;
+            }
+            let mut content = vec![json!({ "type": "text", "text": payload.to_string() })];
+
+            if include_img {
+                if let Ok((jpeg, _)) = rt.video.grab_jpeg_with_grid(quality, max_size, auto_grid) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/jpeg"
+                    }));
+                }
+            }
+            if include_motion {
+                if let Ok((sb_jpg, _, _, _)) = rt
+                    .video
+                    .capture_motion_storyboard_jpeg(motion_ms, 74, 520)
+                    .await
+                {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&sb_jpg);
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/jpeg"
+                    }));
+                }
+            }
+            return Ok(content);
+        }
+
+        if name == "android_motion_storyboard" {
+            let interval_ms = args.get("interval_ms").and_then(|v| v.as_u64()).unwrap_or(320);
+            let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(76) as u8;
+            let tile_max = args.get("tile_max_dim").and_then(|v| v.as_u64()).unwrap_or(540) as u32;
+            let (jpeg, w, h, fids) = rt
+                .video
+                .capture_motion_storyboard_jpeg(interval_ms, quality, tile_max)
+                .await?;
+            let meta = json!({
+                "ok": true,
+                "layout": "2x2",
+                "interval_ms": interval_ms,
+                "width": w,
+                "height": h,
+                "frame_ids": fids,
+                "bytes": jpeg.len()
+            });
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            return Ok(vec![
+                json!({ "type": "text", "text": meta.to_string() }),
+                json!({ "type": "image", "data": b64, "mimeType": "image/jpeg" }),
+            ]);
+        }
+
         if name == "android_observe" {
             let quiet = args
                 .get("settle_quiet_ms")
@@ -253,13 +385,14 @@ impl McpState {
             let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(75) as u8;
             let max_size = args.get("max_size").and_then(|v| v.as_u64()).unwrap_or(1080) as u32;
             let max_nodes = args.get("max_nodes").and_then(|v| v.as_u64()).unwrap_or(250) as u32;
+            let draw_grid = args.get("draw_grid").and_then(|v| v.as_bool()).unwrap_or(false);
             let include_ui = args.get("include_ui").and_then(|v| v.as_bool()).unwrap_or(true);
             let include_img = args
                 .get("include_image")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
-            let (jpeg, meta) = rt.video.grab_jpeg(quality, max_size)?;
+            let (jpeg, meta) = rt.video.grab_jpeg_with_grid(quality, max_size, draw_grid)?;
             let ui_tree = if include_ui {
                 rt.ui_dump(max_nodes, 25).await?
             } else {
@@ -368,6 +501,28 @@ impl McpState {
                     "node_count": nodes.len()
                 })
             }
+            "android_logcat" => {
+                let pkg = args.get("package").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let (rep, _) = rt.diagnose(pkg, false).await?;
+                json!({ "ok": true, "package": rep.env.package, "logs": rep.logs })
+            }
+            "android_perf_vitals" => {
+                let pkg = args.get("package").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let (rep, _) = rt.diagnose(pkg, false).await?;
+                json!({ "ok": true, "env": rep.env, "perf": rep.perf })
+            }
+            "android_ux_audit" => {
+                let (rep, _) = rt.diagnose(None, true).await?;
+                json!({
+                    "ok": true,
+                    "package": rep.env.package,
+                    "mode": rep.env.mode,
+                    "node_count": rep.node_count,
+                    "clickable_count": rep.clickable_count,
+                    "rid_count": rep.rid_count,
+                    "issues": rep.ux_issues
+                })
+            }
             "android_compose_audit" => rt.compose_audit().await?,
             "android_save_clip" => {
                 let path = args
@@ -473,7 +628,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "2.0.0" }
+                    "serverInfo": { "name": "droidagent", "version": "2.3.0" }
                 }
             }),
             "tools/list" => json!({

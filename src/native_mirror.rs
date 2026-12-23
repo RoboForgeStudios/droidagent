@@ -1,4 +1,7 @@
 use crate::control::AgentRuntime;
+use crate::diagnostics::{
+    format_ai_review_markdown, parse_ui_nodes, AppMode, DiagnoseReport, ParsedNode, UxIssue,
+};
 use crate::yuv_gl::YuvGlRenderer;
 use anyhow::Result;
 use arboard::{Clipboard, ImageData};
@@ -9,10 +12,28 @@ use eframe::egui::{
 use eframe::egui_glow;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DRAWER_WIDTH: f32 = 320.0;
+const DRAWER_WIDTH: f32 = 344.0;
+
+// Pro Dark-Glass Palette
+const BG_PANEL: Color32 = Color32::from_rgb(11, 14, 20);
+const BG_CARD: Color32 = Color32::from_rgb(18, 22, 31);
+const BG_SURFACE: Color32 = Color32::from_rgb(24, 30, 42);
+const BG_INPUT: Color32 = Color32::from_rgb(13, 17, 24);
+const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 18);
+const BORDER_MED: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 32);
+const TXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 248);
+const TXT_MUTED: Color32 = Color32::from_rgb(142, 155, 176);
+const TXT_DIM: Color32 = Color32::from_rgb(96, 108, 128);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
+const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
 
 // Official Google Material Symbols Rounded (Apache-2.0) + custom app logo (64x64 RGBA PNGs)
 const PNG_APP_ICON: &[u8] = include_bytes!("../assets/icons/app_icon.png");
@@ -40,6 +61,18 @@ fn load_icon_tex(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle
     let (w, h, rgba) = decode_png_rgba(bytes);
     let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
     ctx.load_texture(name, img, TextureOptions::LINEAR)
+}
+
+fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(w * h / 2);
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    Ok(out)
 }
 
 struct DockIcons {
@@ -70,15 +103,11 @@ impl DockIcons {
     }
 }
 
-#[derive(Clone)]
-struct UiNode {
-    idx: usize,
-    text: String,
-    desc: String,
-    rid: String,
-    cls: String,
-    bounds: [i32; 4],
-    flags: u64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StudioTab {
+    Vitals,
+    Inspect,
+    Live,
 }
 
 #[derive(Clone)]
@@ -142,9 +171,18 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
             let yuv_gl = Arc::new(Mutex::new(YuvGlRenderer::new(gl)));
 
             let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(13, 16, 22);
-            visuals.window_fill = Color32::from_rgb(15, 19, 27);
-            visuals.extreme_bg_color = Color32::BLACK;
+            visuals.panel_fill = BG_PANEL;
+            visuals.window_fill = BG_CARD;
+            visuals.extreme_bg_color = BG_INPUT;
+            visuals.widgets.noninteractive.bg_fill = BG_CARD;
+            visuals.widgets.inactive.bg_fill = BG_SURFACE;
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(33, 41, 56);
+            visuals.widgets.active.bg_fill = Color32::from_rgb(40, 50, 68);
+            visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+            visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+            visuals.widgets.active.corner_radius = CornerRadius::same(7);
+            visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(34, 211, 238, 60);
+            visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
             cc.egui_ctx.set_visuals(visuals);
 
             let icons = DockIcons::load(&cc.egui_ctx);
@@ -165,16 +203,32 @@ struct NativeMirrorApp {
     dragging: bool,
     fullscreen: bool,
     drawer_open: bool,
+    studio_tab: StudioTab,
     xray_on: bool,
+    grid_on: bool,
+    logs_errors_only: bool,
     auto_pause_on_click: bool,
     text_input: String,
     dock_alpha: f32,
     dock_show_until: Instant,
     copied_until: Option<Instant>,
+    review_copied_until: Option<Instant>,
+
+    // Live FPS sparkline history (0.5s buckets, zero alloc overhead)
+    fps_history: VecDeque<f32>,
+    last_fps_sample: Instant,
+
+    // Live diagnostics state (refreshed async only while Studio Drawer is open or on-demand)
+    diag_report: Arc<Mutex<Option<DiagnoseReport>>>,
+    diag_busy: Arc<AtomicBool>,
+    motion_busy: Arc<AtomicBool>,
+    last_diag_poll: Instant,
+    highlighted_issue: Option<UxIssue>,
 
     toast_msg: Arc<Mutex<Option<(String, Instant)>>>,
-    ui_nodes: Arc<Mutex<(String, Option<String>, Vec<UiNode>)>>,
-    hovered_node: Option<UiNode>,
+    ui_nodes: Arc<Mutex<(String, Option<String>, Vec<ParsedNode>)>>,
+    hovered_node: Option<ParsedNode>,
+    pinned_node: Option<ParsedNode>,
 
     marks: Vec<GhostMark>,
     last_event_seq: u64,
@@ -195,22 +249,44 @@ impl NativeMirrorApp {
             dragging: false,
             fullscreen: false,
             drawer_open: false,
+            studio_tab: StudioTab::Vitals,
             xray_on: false,
+            grid_on: false,
+            logs_errors_only: true,
             auto_pause_on_click: false,
             text_input: String::new(),
             dock_alpha: 1.0,
             dock_show_until: Instant::now() + Duration::from_millis(2200),
             copied_until: None,
+            review_copied_until: None,
+            fps_history: VecDeque::with_capacity(64),
+            last_fps_sample: Instant::now(),
+            diag_report: Arc::new(Mutex::new(None)),
+            diag_busy: Arc::new(AtomicBool::new(false)),
+            motion_busy: Arc::new(AtomicBool::new(false)),
+            last_diag_poll: Instant::now() - Duration::from_secs(10),
+            highlighted_issue: None,
             toast_msg: Arc::new(Mutex::new(None)),
             ui_nodes: Arc::new(Mutex::new((String::new(), None, Vec::new()))),
             hovered_node: None,
+            pinned_node: None,
             marks: Vec::new(),
             last_event_seq: 0,
         }
     }
 
     fn show_toast(&self, msg: impl Into<String>) {
-        *self.toast_msg.lock().unwrap() = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
+        *self.toast_msg.lock().unwrap() =
+            Some((msg.into(), Instant::now() + Duration::from_millis(2400)));
+    }
+
+    fn downloads_dir() -> std::path::PathBuf {
+        let dir = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     fn copy_screenshot_to_clipboard(&mut self) {
@@ -226,10 +302,140 @@ impl NativeMirrorApp {
         match Clipboard::new().and_then(|mut cb| cb.set_image(img)) {
             Ok(()) => {
                 self.copied_until = Some(Instant::now() + Duration::from_millis(1400));
-                self.show_toast("Copied! Press Ctrl+V to paste");
+                self.show_toast("Copied screenshot! Press Ctrl+V to paste");
             }
             Err(e) => self.show_toast(format!("Clipboard error: {e}")),
         }
+    }
+
+    /// 1-Click Hero CTA: collects fresh Vitals + Logcat + UX Audit + saves PNG screenshot
+    /// and copies a ready-to-paste AI Review Markdown Packet straight to OS clipboard!
+    fn trigger_copy_ai_review(&mut self, ctx: &egui::Context) {
+        if self.diag_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.review_copied_until = Some(Instant::now() + Duration::from_millis(1800));
+        let rt = self.rt.clone();
+        let store = self.diag_report.clone();
+        let ui_store = self.ui_nodes.clone();
+        let toast = self.toast_msg.clone();
+        let busy = self.diag_busy.clone();
+        let ctx_c = ctx.clone();
+
+        self.tokio.spawn(async move {
+            let res = rt.diagnose(None, true).await;
+            match res {
+                Ok((rep, ui_tree)) => {
+                    // Save crisp PNG screenshot alongside the Markdown review packet
+                    let mut saved_png: Option<String> = None;
+                    if let Some((w, h, rgba)) = rt.video.grab_rgba_snapshot() {
+                        if let Ok(png_bytes) = encode_png_rgba(w, h, &rgba) {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let path = Self::downloads_dir()
+                                .join(format!("droidagent-review-{ts}.png"));
+                            if std::fs::write(&path, &png_bytes).is_ok() {
+                                saved_png = Some(path.display().to_string());
+                            }
+                        }
+                    }
+
+                    let md = format_ai_review_markdown(&rep, saved_png.as_deref(), None);
+                    let nodes = parse_ui_nodes(&ui_tree);
+                    let pkg = rep.env.package.clone();
+                    let hint = ui_tree
+                        .get("compose_hint")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    *ui_store.lock().unwrap() = (pkg, hint, nodes);
+                    *store.lock().unwrap() = Some(rep);
+
+                    let msg = match Clipboard::new().and_then(|mut cb| cb.set_text(md)) {
+                        Ok(()) => "AI Review Packet copied! Paste (Ctrl+V) into Claude/Codex/Antigravity".into(),
+                        Err(e) => format!("Clipboard error: {e}"),
+                    };
+                    *toast.lock().unwrap() =
+                        Some((msg, Instant::now() + Duration::from_millis(2800)));
+                }
+                Err(e) => {
+                    *toast.lock().unwrap() = Some((
+                        format!("Diagnose error: {e}"),
+                        Instant::now() + Duration::from_secs(2),
+                    ));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx_c.request_repaint();
+        });
+    }
+
+    /// Captures a 4-frame 2x2 timestamped Motion Storyboard (great for games/animations) straight to clipboard!
+    fn trigger_motion_storyboard(&self, ctx: &egui::Context) {
+        if self.motion_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.show_toast("Capturing 2×2 Motion Storyboard (1.0s)...");
+        let rt = self.rt.clone();
+        let toast = self.toast_msg.clone();
+        let busy = self.motion_busy.clone();
+        let ctx_c = ctx.clone();
+
+        self.tokio.spawn(async move {
+            match rt.video.capture_motion_storyboard_rgba(320, 520).await {
+                Ok((w, h, rgba, _fids)) => {
+                    let img = ImageData {
+                        width: w,
+                        height: h,
+                        bytes: Cow::Owned(rgba),
+                    };
+                    let msg = match Clipboard::new().and_then(|mut cb| cb.set_image(img)) {
+                        Ok(()) => "Motion 2×2 Storyboard copied! Press Ctrl+V into chat".into(),
+                        Err(e) => format!("Clipboard error: {e}"),
+                    };
+                    *toast.lock().unwrap() =
+                        Some((msg, Instant::now() + Duration::from_millis(2600)));
+                }
+                Err(e) => {
+                    *toast.lock().unwrap() = Some((
+                        format!("Storyboard error: {e}"),
+                        Instant::now() + Duration::from_secs(2),
+                    ));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn trigger_refresh_diagnose(&mut self, ctx: &egui::Context, include_ui: bool) {
+        if self.diag_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_diag_poll = Instant::now();
+        let rt = self.rt.clone();
+        let store = self.diag_report.clone();
+        let ui_store = self.ui_nodes.clone();
+        let busy = self.diag_busy.clone();
+        let ctx_c = ctx.clone();
+
+        self.tokio.spawn(async move {
+            if let Ok((rep, ui_tree)) = rt.diagnose(None, include_ui).await {
+                if include_ui {
+                    let nodes = parse_ui_nodes(&ui_tree);
+                    let pkg = rep.env.package.clone();
+                    let hint = ui_tree
+                        .get("compose_hint")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    *ui_store.lock().unwrap() = (pkg, hint, nodes);
+                }
+                *store.lock().unwrap() = Some(rep);
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx_c.request_repaint();
+        });
     }
 
     fn save_clip_30s(&self) {
@@ -239,12 +445,7 @@ impl NativeMirrorApp {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                let dir = std::env::var("USERPROFILE")
-                    .or_else(|_| std::env::var("HOME"))
-                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
-                    .unwrap_or_else(|_| std::env::temp_dir());
-                let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(format!("droidagent-clip-{ts}.h264"));
+                let path = Self::downloads_dir().join(format!("droidagent-clip-{ts}.h264"));
                 match std::fs::write(&path, &bytes) {
                     Ok(()) => {
                         if let Ok(mut cb) = Clipboard::new() {
@@ -279,35 +480,7 @@ impl NativeMirrorApp {
                         .get("compose_hint")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let mut parsed = Vec::new();
-                    if let Some(arr) = tree.get("nodes").and_then(|v| v.as_array()) {
-                        for n in arr {
-                            if let Some(a) = n.as_array() {
-                                if a.len() < 7 {
-                                    continue;
-                                }
-                                let b = a[5].as_array();
-                                let bounds = match b {
-                                    Some(ba) if ba.len() == 4 => [
-                                        ba[0].as_i64().unwrap_or(0) as i32,
-                                        ba[1].as_i64().unwrap_or(0) as i32,
-                                        ba[2].as_i64().unwrap_or(0) as i32,
-                                        ba[3].as_i64().unwrap_or(0) as i32,
-                                    ],
-                                    _ => continue,
-                                };
-                                parsed.push(UiNode {
-                                    idx: a[0].as_u64().unwrap_or(0) as usize,
-                                    text: a[1].as_str().unwrap_or("").to_string(),
-                                    desc: a[2].as_str().unwrap_or("").to_string(),
-                                    rid: a[3].as_str().unwrap_or("").to_string(),
-                                    cls: a[4].as_str().unwrap_or("").to_string(),
-                                    bounds,
-                                    flags: a[6].as_u64().unwrap_or(0),
-                                });
-                            }
-                        }
-                    }
+                    let parsed = parse_ui_nodes(&tree);
                     let count = parsed.len();
                     *store.lock().unwrap() = (pkg, hint, parsed);
                     *toast.lock().unwrap() = Some((
@@ -329,6 +502,9 @@ impl NativeMirrorApp {
 
     fn toggle_drawer(&mut self, ctx: &egui::Context) {
         self.drawer_open = !self.drawer_open;
+        if self.drawer_open {
+            self.trigger_refresh_diagnose(ctx, true);
+        }
         if !self.fullscreen {
             if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
                 let new_w = if self.drawer_open {
@@ -415,6 +591,903 @@ impl NativeMirrorApp {
         self.marks
             .retain(|m| m.created.elapsed() < Duration::from_millis(750));
     }
+
+    /// Pro DevTool Studio Side Panel (Vitals | Inspect | Live) + Hero AI Review CTA + Compact Bottom Controls
+    fn render_studio_drawer(
+        &mut self,
+        ctx: &egui::Context,
+        meta: &crate::video::VideoMeta,
+        dev_w: f32,
+        dev_h: f32,
+        paused: bool,
+    ) {
+        // Gentle background refresh every 3.5s ONLY while Studio is open
+        if self.last_diag_poll.elapsed() > Duration::from_millis(3500) {
+            self.trigger_refresh_diagnose(ctx, self.studio_tab == StudioTab::Inspect);
+        }
+
+        let report_opt = self.diag_report.lock().unwrap().clone();
+        let diag_busy = self.diag_busy.load(Ordering::Relaxed);
+        let motion_busy = self.motion_busy.load(Ordering::Relaxed);
+
+        egui::SidePanel::right("studio_drawer")
+            .exact_width(DRAWER_WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 12,
+                        bottom: 12,
+                    })
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                // ── 1. HEADER: Brand + App Package + Mode Badge + Decoder Badge ──
+                ui.horizontal(|ui| {
+                    let dot_col = if paused { ACCENT_AMBER } else { ACCENT_EMERALD };
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot_col);
+                    ui.label(
+                        egui::RichText::new("droidagent Studio")
+                            .size(13.5)
+                            .strong()
+                            .color(TXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (mode_txt, mode_fg, mode_bg) = match report_opt.as_ref().map(|r| r.env.mode) {
+                            Some(AppMode::GameCanvas) => (
+                                "GAME",
+                                ACCENT_VIOLET,
+                                Color32::from_rgba_unmultiplied(167, 139, 250, 32),
+                            ),
+                            Some(AppMode::Compose) => (
+                                "COMPOSE",
+                                ACCENT_CYAN,
+                                Color32::from_rgba_unmultiplied(34, 211, 238, 28),
+                            ),
+                            Some(AppMode::Flutter) => (
+                                "FLUTTER",
+                                Color32::from_rgb(96, 165, 250),
+                                Color32::from_rgba_unmultiplied(96, 165, 250, 28),
+                            ),
+                            _ => (
+                                "VIEWS",
+                                TXT_MUTED,
+                                Color32::from_rgba_unmultiplied(148, 163, 184, 24),
+                            ),
+                        };
+                        draw_badge(ui, mode_txt, mode_fg, mode_bg);
+                        let dec_short = if meta.decoder_name.contains("Zero-Copy") {
+                            "NVDEC"
+                        } else if meta.decoder_name.contains("D3D11") {
+                            "D3D11"
+                        } else {
+                            "SW"
+                        };
+                        draw_badge(
+                            ui,
+                            dec_short,
+                            ACCENT_EMERALD,
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 24),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                // Foreground package & refresh pill
+                let pkg_display = report_opt
+                    .as_ref()
+                    .map(|r| {
+                        if r.env.package.is_empty() {
+                            format!("{}×{}", dev_w as u32, dev_h as u32)
+                        } else {
+                            let short_act = r.env.activity.rsplit('.').next().unwrap_or("");
+                            if short_act.is_empty() {
+                                r.env.package.clone()
+                            } else {
+                                format!("{} · {}", r.env.package, short_act)
+                            }
+                        }
+                    })
+                    .unwrap_or_else(|| format!("{}×{} · sampling...", dev_w as u32, dev_h as u32));
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(pkg_display)
+                                .size(11.0)
+                                .color(TXT_MUTED)
+                                .monospace(),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if diag_busy { "Sync..." } else { "Sync" };
+                        if sleek_pill_btn(
+                            ui,
+                            lbl,
+                            48.0,
+                            20.0,
+                            BG_SURFACE,
+                            BORDER_SUBTLE,
+                            TXT_MUTED,
+                        )
+                        .clicked()
+                        {
+                            self.trigger_refresh_diagnose(ctx, true);
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // ── 2. HERO AI ACTIONS: Copy AI Review Packet + Motion 2x2 Storyboard ──
+                let copied_review = self
+                    .review_copied_until
+                    .map(|u| Instant::now() < u)
+                    .unwrap_or(false);
+                if copied_review {
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let total_w = ui.available_width();
+                    let review_w = (total_w - 8.0) * 0.62;
+                    let motion_w = total_w - 8.0 - review_w;
+
+                    let (r_lbl, r_bg, r_stroke, r_txt) = if copied_review {
+                        (
+                            "Copied AI Packet!",
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 46),
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 180),
+                            ACCENT_EMERALD,
+                        )
+                    } else if diag_busy {
+                        (
+                            "Collecting...",
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 28),
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 110),
+                            ACCENT_CYAN,
+                        )
+                    } else {
+                        (
+                            "Copy AI Review",
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 36),
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 150),
+                            Color32::from_rgb(165, 243, 252),
+                        )
+                    };
+                    if sleek_pill_btn(ui, r_lbl, review_w, 32.0, r_bg, r_stroke, r_txt)
+                        .on_hover_text("Copy full Markdown Review Packet (Vitals + Logcat + UX Audit + Screenshot path) for Claude / Codex / Antigravity")
+                        .clicked()
+                    {
+                        self.trigger_copy_ai_review(ctx);
+                    }
+
+                    let m_lbl = if motion_busy { "Capturing..." } else { "Motion 2×2" };
+                    if sleek_pill_btn(
+                        ui,
+                        m_lbl,
+                        motion_w,
+                        32.0,
+                        Color32::from_rgba_unmultiplied(167, 139, 250, 26),
+                        Color32::from_rgba_unmultiplied(167, 139, 250, 110),
+                        Color32::from_rgb(221, 214, 254),
+                    )
+                    .on_hover_text("Capture 4 live frames over 1.0s as a 2×2 timestamped storyboard & copy to clipboard (ideal for games & animations)")
+                    .clicked()
+                    {
+                        self.trigger_motion_storyboard(ctx);
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // ── 3. SEGMENTED TAB CONTROL: Vitals | Inspect | Live ──
+                let issue_cnt = report_opt.as_ref().map(|r| r.ux_issues.len()).unwrap_or(0);
+                let err_cnt = report_opt.as_ref().map(|r| r.logs.error_count).unwrap_or(0);
+
+                egui::Frame::new()
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(egui::Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let tw = (ui.available_width() - 6.0) / 3.0;
+                            let tabs = [
+                                (StudioTab::Vitals, "Vitals".to_string(), None),
+                                (
+                                    StudioTab::Inspect,
+                                    if issue_cnt > 0 {
+                                        format!("Inspect ({issue_cnt})")
+                                    } else {
+                                        "Inspect".to_string()
+                                    },
+                                    if issue_cnt > 0 { Some(ACCENT_AMBER) } else { None },
+                                ),
+                                (
+                                    StudioTab::Live,
+                                    if err_cnt > 0 {
+                                        format!("Live ({err_cnt})")
+                                    } else {
+                                        "Live".to_string()
+                                    },
+                                    if err_cnt > 0 { Some(ACCENT_ROSE) } else { None },
+                                ),
+                            ];
+                            for (tab, label, dot) in tabs {
+                                let active = self.studio_tab == tab;
+                                let bg = if active { BG_SURFACE } else { Color32::TRANSPARENT };
+                                let stroke = if active { BORDER_MED } else { Color32::TRANSPARENT };
+                                let tc = if active {
+                                    TXT_PRIMARY
+                                } else if let Some(c) = dot {
+                                    c
+                                } else {
+                                    TXT_MUTED
+                                };
+                                if sleek_pill_btn(ui, &label, tw, 25.0, bg, stroke, tc).clicked() {
+                                    self.studio_tab = tab;
+                                    if tab == StudioTab::Inspect {
+                                        self.trigger_refresh_diagnose(ctx, true);
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                // Reserve clean space at the bottom for the pinned device control dock
+                let body_h = (ui.available_height() - 94.0).max(120.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("studio_body_scroll")
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.studio_tab {
+                        StudioTab::Vitals => {
+                            self.render_tab_vitals(ui, meta, report_opt.as_ref());
+                        }
+                        StudioTab::Inspect => {
+                            self.render_tab_inspect(ui, ctx, report_opt.as_ref());
+                        }
+                        StudioTab::Live => {
+                            self.render_tab_live(ui, report_opt.as_ref());
+                        }
+                    });
+
+                // ── 4. PINNED COMPACT BOTTOM DEVICE CONTROL DOCK ──
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let bw = (ui.available_width() - 20.0) / 5.0;
+                            if sleek_pill_btn(ui, "Back", bw, 24.0, BG_SURFACE, BORDER_SUBTLE, TXT_PRIMARY).clicked() {
+                                self.send_key(json!("back"));
+                            }
+                            if sleek_pill_btn(ui, "Home", bw, 24.0, BG_SURFACE, BORDER_SUBTLE, TXT_PRIMARY).clicked() {
+                                self.send_key(json!("home"));
+                            }
+                            if sleek_pill_btn(ui, "Apps", bw, 24.0, BG_SURFACE, BORDER_SUBTLE, TXT_PRIMARY).clicked() {
+                                self.send_key(json!("app_switch"));
+                            }
+                            if sleek_pill_btn(
+                                ui,
+                                "Allow",
+                                bw,
+                                24.0,
+                                Color32::from_rgba_unmultiplied(52, 211, 153, 22),
+                                Color32::from_rgba_unmultiplied(52, 211, 153, 75),
+                                ACCENT_EMERALD,
+                            )
+                            .on_hover_text("Auto-allow Android permission dialog")
+                            .clicked()
+                            {
+                                let rt = self.rt.clone();
+                                let toast = self.toast_msg.clone();
+                                let c = ctx.clone();
+                                self.tokio.spawn(async move {
+                                    let msg = match rt.handle_dialog("allow", true).await {
+                                        Ok(r) if r.get("detected").and_then(|v| v.as_bool()) == Some(true) => {
+                                            format!(
+                                                "Allowed: {}",
+                                                r.get("matched_text").and_then(|v| v.as_str()).unwrap_or("dialog")
+                                            )
+                                        }
+                                        Ok(_) => "No permission dialog on screen".into(),
+                                        Err(e) => format!("Dialog error: {e}"),
+                                    };
+                                    *toast.lock().unwrap() = Some((msg, Instant::now() + Duration::from_secs(2)));
+                                    c.request_repaint();
+                                });
+                            }
+                            if sleek_pill_btn(ui, "Power", bw, 24.0, BG_SURFACE, BORDER_SUBTLE, TXT_MUTED).clicked() {
+                                self.send_key(json!("power"));
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let w = (ui.available_width() - 56.0).max(110.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.text_input)
+                                    .desired_width(w)
+                                    .hint_text("Type text & press Enter...")
+                                    .margin(egui::Margin::symmetric(8, 5)),
+                            );
+                            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (sleek_pill_btn(
+                                ui,
+                                "Send",
+                                50.0,
+                                26.0,
+                                Color32::from_rgba_unmultiplied(34, 211, 238, 30),
+                                Color32::from_rgba_unmultiplied(34, 211, 238, 90),
+                                ACCENT_CYAN,
+                            )
+                            .clicked()
+                                || enter)
+                                && !self.text_input.is_empty()
+                            {
+                                let txt = std::mem::take(&mut self.text_input);
+                                self.send_text(txt);
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn render_tab_vitals(
+        &mut self,
+        ui: &mut egui::Ui,
+        meta: &crate::video::VideoMeta,
+        rep: Option<&DiagnoseReport>,
+    ) {
+        // 1. Live FPS Sparkline Card
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("LIVE STREAM").size(10.5).color(TXT_DIM).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{:.1} Mbps", meta.bitrate_kbps as f32 / 1000.0))
+                            .size(10.5)
+                            .color(TXT_MUTED)
+                            .monospace(),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let fps_col = if meta.fps >= 45.0 {
+                    ACCENT_EMERALD
+                } else if meta.fps >= 20.0 {
+                    ACCENT_CYAN
+                } else {
+                    TXT_MUTED
+                };
+                ui.label(
+                    egui::RichText::new(format!("{:.0}", meta.fps))
+                        .size(24.0)
+                        .strong()
+                        .color(fps_col)
+                        .monospace(),
+                );
+                ui.label(egui::RichText::new("FPS").size(11.0).color(TXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(r) = rep {
+                        let theme = match r.env.dark_mode {
+                            Some(true) => "Dark",
+                            Some(false) => "Light",
+                            None => "Auto",
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}dpi · {} · {}",
+                                r.env.density_dpi, theme, r.env.locale
+                            ))
+                            .size(10.5)
+                            .color(TXT_DIM),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            // Sparkline canvas
+            let desired = Vec2::new(ui.available_width(), 48.0);
+            let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(6), BG_INPUT);
+            // Reference 60 & 30 fps guide lines
+            let y30 = rect.bottom() - rect.height() * 0.45;
+            p.line_segment(
+                [Pos2::new(rect.left() + 4.0, y30), Pos2::new(rect.right() - 4.0, y30)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+            );
+
+            if self.fps_history.len() >= 2 {
+                let n = self.fps_history.len();
+                let mut pts = Vec::with_capacity(n);
+                for (i, &v) in self.fps_history.iter().enumerate() {
+                    let x = rect.left() + 4.0 + (i as f32 / (n - 1).max(1) as f32) * (rect.width() - 8.0);
+                    let norm = (v / 66.0).clamp(0.04, 1.0);
+                    let y = rect.bottom() - 4.0 - norm * (rect.height() - 8.0);
+                    pts.push(Pos2::new(x, y));
+                }
+                for w in pts.windows(2) {
+                    let seg_col = if w[1].y < rect.bottom() - rect.height() * 0.5 {
+                        ACCENT_EMERALD
+                    } else {
+                        ACCENT_CYAN
+                    };
+                    p.line_segment([w[0], w[1]], Stroke::new(1.8_f32, seg_col));
+                }
+                if let Some(&last) = pts.last() {
+                    p.circle_filled(last, 3.0, ACCENT_EMERALD);
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2. 3 Compact Metric Tiles: Jank% | RAM PSS | P95 Frame
+        let (jank_str, jank_sub, jank_col, ram_str, ram_sub, p95_str, p95_sub, p95_col) =
+            if let Some(r) = rep {
+                let jc = if r.perf.jank_pct >= 15.0 {
+                    ACCENT_ROSE
+                } else if r.perf.jank_pct >= 5.0 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_EMERALD
+                };
+                let pc = if r.perf.p95_ms >= 24.0 {
+                    ACCENT_ROSE
+                } else if r.perf.p95_ms >= 16.7 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_EMERALD
+                };
+                (
+                    format!("{:.1}%", r.perf.jank_pct),
+                    format!("{}/{} f", r.perf.janky_frames, r.perf.total_frames),
+                    jc,
+                    format!("{:.0}M", r.perf.total_pss_mb),
+                    format!("GFX {:.0}M", r.perf.graphics_mb),
+                    format!("{:.0}ms", r.perf.p95_ms),
+                    format!("p99 {:.0}ms", r.perf.p99_ms),
+                    pc,
+                )
+            } else {
+                (
+                    "—".into(),
+                    "sampling".into(),
+                    TXT_MUTED,
+                    "—".into(),
+                    "PSS".into(),
+                    "—".into(),
+                    "gfxinfo".into(),
+                    TXT_MUTED,
+                )
+            };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let tw = (ui.available_width() - 12.0) / 3.0;
+            metric_tile(ui, tw, "JANK", &jank_str, &jank_sub, jank_col);
+            metric_tile(ui, tw, "RAM PSS", &ram_str, &ram_sub, ACCENT_CYAN);
+            metric_tile(ui, tw, "P95 FRAME", &p95_str, &p95_sub, p95_col);
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Health & AI Readiness Summary Card
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("HEALTH & FINDINGS").size(10.5).color(TXT_DIM).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(r) = rep {
+                        let th_col = if r.perf.thermal_status == "NONE" || r.perf.thermal_status == "OK" {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_AMBER
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("Thermal: {}", r.perf.thermal_status))
+                                .size(10.5)
+                                .color(th_col),
+                        );
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if let Some(r) = rep {
+                // Status pills row
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    if r.logs.crash_detected {
+                        draw_badge(ui, "CRASH!", ACCENT_ROSE, Color32::from_rgba_unmultiplied(251, 113, 133, 36));
+                    } else {
+                        draw_badge(ui, "0 Crashes", ACCENT_EMERALD, Color32::from_rgba_unmultiplied(52, 211, 153, 24));
+                    }
+                    if r.logs.error_count > 0 {
+                        draw_badge(
+                            ui,
+                            &format!("{} Log Errors", r.logs.error_count),
+                            ACCENT_ROSE,
+                            Color32::from_rgba_unmultiplied(251, 113, 133, 30),
+                        );
+                    }
+                    if r.logs.skipped_frames_count > 0 {
+                        draw_badge(
+                            ui,
+                            &format!("{} Skipped Frames", r.logs.skipped_frames_count),
+                            ACCENT_AMBER,
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 28),
+                        );
+                    }
+                    if r.ux_issues.is_empty() {
+                        draw_badge(ui, "UX Clean", ACCENT_EMERALD, Color32::from_rgba_unmultiplied(52, 211, 153, 24));
+                    } else {
+                        draw_badge(
+                            ui,
+                            &format!("{} Findings", r.ux_issues.len()),
+                            ACCENT_AMBER,
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 28),
+                        );
+                    }
+                });
+
+                if !r.ux_issues.is_empty() {
+                    ui.add_space(6.0);
+                    for issue in r.ux_issues.iter().take(5) {
+                        if render_issue_row(ui, issue, self.highlighted_issue.as_ref()) {
+                            self.toggle_highlight_issue(issue.clone());
+                        }
+                    }
+                }
+            } else {
+                ui.label(egui::RichText::new("Collecting device vitals & logcat...").size(11.5).color(TXT_MUTED));
+            }
+        });
+    }
+
+    fn render_tab_inspect(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rep: Option<&DiagnoseReport>,
+    ) {
+        // 1. Overlay Toggles: UI X-Ray + Game Coordinate Grid
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let bw = (ui.available_width() - 8.0) * 0.5;
+            let (x_bg, x_st, x_tc) = if self.xray_on {
+                (
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 36),
+                    Color32::from_rgba_unmultiplied(34, 211, 238, 150),
+                    ACCENT_CYAN,
+                )
+            } else {
+                (BG_CARD, BORDER_SUBTLE, TXT_MUTED)
+            };
+            if sleek_pill_btn(ui, "UI X-Ray (Alt+X)", bw, 28.0, x_bg, x_st, x_tc).clicked() {
+                self.xray_on = !self.xray_on;
+                if self.xray_on {
+                    self.trigger_refresh_ui(ctx);
+                }
+            }
+
+            let (g_bg, g_st, g_tc) = if self.grid_on {
+                (
+                    Color32::from_rgba_unmultiplied(167, 139, 250, 36),
+                    Color32::from_rgba_unmultiplied(167, 139, 250, 150),
+                    ACCENT_VIOLET,
+                )
+            } else {
+                (BG_CARD, BORDER_SUBTLE, TXT_MUTED)
+            };
+            if sleek_pill_btn(ui, "Game Grid (Alt+G)", bw, 28.0, g_bg, g_st, g_tc)
+                .on_hover_text("Overlay A1..D8 pixel coordinate grid over phone (ideal for Unity/Godot/Unreal games)")
+                .clicked()
+            {
+                self.grid_on = !self.grid_on;
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Hovered / Pinned UI Node Card
+        let active_node = self.hovered_node.clone().or_else(|| self.pinned_node.clone());
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("INSPECTED NODE").size(10.5).color(TXT_DIM).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(ref n) = active_node {
+                        if sleek_pill_btn(
+                            ui,
+                            "Copy Selector",
+                            86.0,
+                            20.0,
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 24),
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 90),
+                            ACCENT_EMERALD,
+                        )
+                        .clicked()
+                        {
+                            let sel = if !n.rid.is_empty() {
+                                format!("rid=\"{}\"", n.rid)
+                            } else if !n.text.is_empty() {
+                                format!("text=\"{}\"", n.text)
+                            } else {
+                                format!("desc=\"{}\"", n.desc)
+                            };
+                            if let Ok(mut cb) = Clipboard::new() {
+                                let _ = cb.set_text(sel.clone());
+                            }
+                            self.show_toast(format!("Copied: {sel}"));
+                        }
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            if let Some(ref n) = active_node {
+                let short_cls = n.cls.rsplit('.').next().unwrap_or(&n.cls);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("#{} {short_cls}", n.idx))
+                            .size(12.0)
+                            .strong()
+                            .color(TXT_PRIMARY)
+                            .monospace(),
+                    );
+                    if (n.flags & 1) != 0 {
+                        draw_badge(ui, "clickable", ACCENT_CYAN, Color32::from_rgba_unmultiplied(34, 211, 238, 26));
+                    }
+                    if (n.flags & 2) != 0 {
+                        draw_badge(ui, "editable", ACCENT_VIOLET, Color32::from_rgba_unmultiplied(167, 139, 250, 26));
+                    }
+                });
+                if !n.rid.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("rid: {}", n.rid))
+                            .size(11.0)
+                            .color(ACCENT_EMERALD)
+                            .monospace(),
+                    );
+                }
+                if !n.text.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("text: \"{}\"", n.text))
+                            .size(11.0)
+                            .color(ACCENT_CYAN),
+                    );
+                }
+                if !n.desc.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("desc: {}", n.desc))
+                            .size(11.0)
+                            .color(TXT_MUTED),
+                    );
+                }
+                let dpi = rep.map(|r| r.env.density_dpi).unwrap_or(420) as f32 / 160.0;
+                let w_dp = (n.bounds[2] - n.bounds[0]) as f32 / dpi;
+                let h_dp = (n.bounds[3] - n.bounds[1]) as f32 / dpi;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "bounds: {:?}  ({:.0}×{:.0}dp)",
+                        n.bounds, w_dp, h_dp
+                    ))
+                    .size(10.5)
+                    .color(TXT_DIM)
+                    .monospace(),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Enable UI X-Ray (Alt+X) and hover the phone. Alt+Click copies selector.")
+                        .size(11.0)
+                        .color(TXT_MUTED),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Interactive Deterministic UX Audit List (click any item to spotlight it on phone!)
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("UX & LAYOUT AUDIT").size(10.5).color(TXT_DIM).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.highlighted_issue.is_some()
+                        && sleek_pill_btn(ui, "Clear Pin", 62.0, 19.0, BG_SURFACE, BORDER_SUBTLE, TXT_MUTED)
+                            .clicked()
+                    {
+                        self.highlighted_issue = None;
+                    }
+                });
+            });
+            ui.add_space(5.0);
+            if let Some(r) = rep {
+                if r.ux_issues.is_empty() {
+                    ui.label(
+                        egui::RichText::new("✓ No touch-target, contrast, overlap, or clipping issues detected.")
+                            .size(11.5)
+                            .color(ACCENT_EMERALD),
+                    );
+                } else {
+                    for issue in &r.ux_issues {
+                        if render_issue_row(ui, issue, self.highlighted_issue.as_ref()) {
+                            self.toggle_highlight_issue(issue.clone());
+                        }
+                    }
+                }
+            } else {
+                ui.label(egui::RichText::new("Running UX & WCAG contrast audit...").size(11.0).color(TXT_MUTED));
+            }
+        });
+    }
+
+    fn render_tab_live(&mut self, ui: &mut egui::Ui, rep: Option<&DiagnoseReport>) {
+        // 1. Filtered Foreground App Logcat
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("APP LOGCAT").size(10.5).color(TXT_DIM).strong());
+                if let Some(r) = rep {
+                    if !r.logs.pid.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("pid {}", r.logs.pid))
+                                .size(10.0)
+                                .color(TXT_DIM)
+                                .monospace(),
+                        );
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if sleek_pill_btn(ui, "Copy", 44.0, 19.0, BG_SURFACE, BORDER_SUBTLE, TXT_MUTED)
+                        .clicked()
+                    {
+                        if let Some(r) = rep {
+                            let dump = r
+                                .logs
+                                .entries
+                                .iter()
+                                .map(|e| format!("{} {}/{}: {}", e.ts, e.level, e.tag, e.msg))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if let Ok(mut cb) = Clipboard::new() {
+                                let _ = cb.set_text(dump);
+                            }
+                            self.show_toast("Copied app logcat!");
+                        }
+                    }
+                    let filt_lbl = if self.logs_errors_only { "E/W" } else { "All" };
+                    let filt_col = if self.logs_errors_only { ACCENT_AMBER } else { TXT_MUTED };
+                    if sleek_pill_btn(ui, filt_lbl, 36.0, 19.0, BG_SURFACE, BORDER_SUBTLE, filt_col)
+                        .clicked()
+                    {
+                        self.logs_errors_only = !self.logs_errors_only;
+                    }
+                });
+            });
+            ui.add_space(5.0);
+
+            if let Some(r) = rep {
+                let shown: Vec<_> = r
+                    .logs
+                    .entries
+                    .iter()
+                    .filter(|e| !self.logs_errors_only || matches!(e.level, 'E' | 'F' | 'W') || e.tag == "Choreographer")
+                    .rev()
+                    .take(18)
+                    .collect();
+                if shown.is_empty() {
+                    ui.label(
+                        egui::RichText::new("✓ Zero errors or warnings for foreground app.")
+                            .size(11.0)
+                            .color(ACCENT_EMERALD),
+                    );
+                } else {
+                    for e in shown {
+                        let col = match e.level {
+                            'E' | 'F' => ACCENT_ROSE,
+                            'W' => ACCENT_AMBER,
+                            _ => TXT_MUTED,
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                egui::RichText::new(format!("{}/{}", e.level, e.tag))
+                                    .size(10.0)
+                                    .color(col)
+                                    .monospace()
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(&e.msg)
+                                    .size(10.0)
+                                    .color(TXT_PRIMARY)
+                                    .monospace(),
+                            );
+                        });
+                    }
+                }
+            } else {
+                ui.label(egui::RichText::new("Loading foreground app logs...").size(11.0).color(TXT_MUTED));
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Compact AI Action Timeline + Human Takeover Guard
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("AI TIMELINE").size(10.5).color(TXT_DIM).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut self.auto_pause_on_click, "Auto-pause on click");
+                });
+            });
+            ui.add_space(4.0);
+            for ev in self.rt.recent_events().into_iter().rev().take(15) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        egui::RichText::new(&ev.kind)
+                            .size(10.5)
+                            .color(ACCENT_CYAN)
+                            .monospace()
+                            .strong(),
+                    );
+                    let detail = match ev.kind.as_str() {
+                        "tap" => format!(
+                            "({},{}) {}",
+                            ev.data.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
+                            ev.data.get("y").and_then(|v| v.as_i64()).unwrap_or(0),
+                            ev.data.get("label").and_then(|v| v.as_str()).unwrap_or("")
+                        ),
+                        "launch" => ev.data.get("package").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        "key" => ev.data.get("key").map(|v| v.to_string()).unwrap_or_default(),
+                        _ => ev
+                            .data
+                            .get("reason")
+                            .or_else(|| ev.data.get("serial"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .into(),
+                    };
+                    ui.label(
+                        egui::RichText::new(detail)
+                            .size(10.5)
+                            .color(TXT_MUTED)
+                            .monospace(),
+                    );
+                });
+            }
+        });
+    }
+
+    fn toggle_highlight_issue(&mut self, issue: UxIssue) {
+        let same = self
+            .highlighted_issue
+            .as_ref()
+            .map(|cur| cur.code == issue.code && cur.bounds == issue.bounds)
+            .unwrap_or(false);
+        if same {
+            self.highlighted_issue = None;
+        } else {
+            self.highlighted_issue = Some(issue);
+        }
+    }
 }
 
 impl eframe::App for NativeMirrorApp {
@@ -431,12 +1504,22 @@ impl eframe::App for NativeMirrorApp {
         let dev_h = meta.device_height.max(self.rt.session.height).max(1) as f32;
         let paused = self.rt.is_paused();
 
+        // Sample FPS for sparkline every 450ms (negligible cost)
+        if self.last_fps_sample.elapsed() >= Duration::from_millis(450) {
+            self.last_fps_sample = Instant::now();
+            if self.fps_history.len() >= 52 {
+                self.fps_history.pop_front();
+            }
+            self.fps_history.push_back(meta.fps);
+        }
+
         // Global shortcuts
         if !ctx.wants_keyboard_input() {
             let mut copy_shot = false;
             let mut toggle_studio = false;
             let mut toggle_fs = false;
             let mut toggle_xray = false;
+            let mut toggle_grid = false;
             let mut toggle_pause = false;
             let mut paste_clip = false;
 
@@ -469,6 +1552,8 @@ impl eframe::App for NativeMirrorApp {
                                 self.send_key(json!("enter"));
                             } else if modifiers.alt && *key == egui::Key::X {
                                 toggle_xray = true;
+                            } else if modifiers.alt && *key == egui::Key::G {
+                                toggle_grid = true;
                             } else if modifiers.alt && *key == egui::Key::P {
                                 toggle_pause = true;
                             }
@@ -506,6 +1591,14 @@ impl eframe::App for NativeMirrorApp {
                     self.trigger_refresh_ui(ctx);
                 }
             }
+            if toggle_grid {
+                self.grid_on = !self.grid_on;
+                self.show_toast(if self.grid_on {
+                    "Game Coordinate Grid: ON"
+                } else {
+                    "Game Coordinate Grid: OFF"
+                });
+            }
             if toggle_pause {
                 if paused {
                     self.rt.resume();
@@ -515,188 +1608,9 @@ impl eframe::App for NativeMirrorApp {
             }
         }
 
-        // Studio Drawer
+        // Pro Studio Drawer
         if self.drawer_open {
-            egui::SidePanel::right("studio_drawer")
-                .exact_width(DRAWER_WIDTH)
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(14, 17, 23))
-                        .inner_margin(egui::Margin::same(12))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20))),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        let dot_col = if paused {
-                            Color32::from_rgb(251, 191, 36)
-                        } else {
-                            Color32::from_rgb(52, 211, 153)
-                        };
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, dot_col);
-                        ui.strong("droidagent Studio");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.weak(format!("{}×{}", dev_w as u32, dev_h as u32));
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    let (pkg, hint, _) = self.ui_nodes.lock().unwrap().clone();
-                    if let Some(h) = hint {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 26))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 85)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(8.0)
-                            .show(ui, |ui| {
-                                ui.colored_label(Color32::from_rgb(253, 230, 138), h);
-                            });
-                        ui.add_space(6.0);
-                    }
-
-                    // Device controls card
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.weak("DEVICE");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new(pkg).weak().size(11.0)).truncate());
-                                });
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                if ui.button("Back").clicked() {
-                                    self.send_key(json!("back"));
-                                }
-                                if ui.button("Home").clicked() {
-                                    self.send_key(json!("home"));
-                                }
-                                if ui.button("Recents").clicked() {
-                                    self.send_key(json!("app_switch"));
-                                }
-                                if ui.button("Power").clicked() {
-                                    self.send_key(json!("power"));
-                                }
-                                if ui.button("Allow Dialog").clicked() {
-                                    let rt = self.rt.clone();
-                                    let toast = self.toast_msg.clone();
-                                    let c = ctx.clone();
-                                    self.tokio.spawn(async move {
-                                        let msg = match rt.handle_dialog("allow", true).await {
-                                            Ok(r) if r.get("detected").and_then(|v| v.as_bool()) == Some(true) => {
-                                                format!(
-                                                    "Handled: {}",
-                                                    r.get("matched_text").and_then(|v| v.as_str()).unwrap_or("dialog")
-                                                )
-                                            }
-                                            Ok(_) => "No permission dialog detected".into(),
-                                            Err(e) => format!("Dialog error: {e}"),
-                                        };
-                                        *toast.lock().unwrap() = Some((msg, Instant::now() + Duration::from_secs(2)));
-                                        c.request_repaint();
-                                    });
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let w = (ui.available_width() - 56.0).max(120.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.text_input)
-                                        .desired_width(w)
-                                        .hint_text("Type text & Enter..."),
-                                );
-                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if (ui.button("Send").clicked() || enter) && !self.text_input.is_empty() {
-                                    let txt = std::mem::take(&mut self.text_input);
-                                    self.send_text(txt);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.checkbox(&mut self.auto_pause_on_click, "Auto-pause AI when I click");
-                        });
-
-                    ui.add_space(6.0);
-
-                    // UI X-Ray Inspector Card
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.weak("UI X-RAY NODE");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("Refresh").clicked() {
-                                        self.trigger_refresh_ui(ctx);
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            if let Some(ref n) = self.hovered_node {
-                                ui.monospace(format!("#{} {}", n.idx, n.cls));
-                                if !n.rid.is_empty() {
-                                    ui.colored_label(Color32::from_rgb(52, 211, 153), format!("rid: {}", n.rid));
-                                }
-                                if !n.text.is_empty() {
-                                    ui.colored_label(Color32::from_rgb(34, 211, 238), format!("text: {}", n.text));
-                                }
-                                if !n.desc.is_empty() {
-                                    ui.label(format!("desc: {}", n.desc));
-                                }
-                                ui.weak(format!("bounds: {:?}", n.bounds));
-                            } else {
-                                ui.weak("Toggle UI X-Ray (Alt+X) and hover phone. Alt+Click copies selector.");
-                            }
-                        });
-
-                    ui.add_space(6.0);
-
-                    // Action Timeline fills remaining height cleanly
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_min_height((ui.available_height() - 4.0).max(120.0));
-                            ui.weak("ACTION TIMELINE");
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for ev in self.rt.recent_events().into_iter().rev().take(40) {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.colored_label(Color32::from_rgb(34, 211, 238), &ev.kind);
-                                            let detail = match ev.kind.as_str() {
-                                                "tap" => format!(
-                                                    "({},{}) {}",
-                                                    ev.data.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
-                                                    ev.data.get("y").and_then(|v| v.as_i64()).unwrap_or(0),
-                                                    ev.data.get("label").and_then(|v| v.as_str()).unwrap_or("")
-                                                ),
-                                                "launch" => ev.data.get("package").and_then(|v| v.as_str()).unwrap_or("").into(),
-                                                "key" => ev.data.get("key").map(|v| v.to_string()).unwrap_or_default(),
-                                                _ => ev
-                                                    .data
-                                                    .get("reason")
-                                                    .or_else(|| ev.data.get("serial"))
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("")
-                                                    .into(),
-                                            };
-                                            ui.monospace(detail);
-                                        });
-                                    }
-                                });
-                        });
-                });
+            self.render_studio_drawer(ctx, &meta, dev_w, dev_h, paused);
         }
 
         // 100% Full-bleed edge-to-edge phone stage
@@ -730,6 +1644,75 @@ impl eframe::App for NativeMirrorApp {
                         FontId::proportional(14.0),
                         Color32::from_gray(160),
                     );
+                }
+
+                // Optional Game Coordinate Grid Overlay (A1..D8 + exact device pixel coords!)
+                if self.grid_on {
+                    let cols = 4usize;
+                    let rows = 8usize;
+                    let line_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(167, 139, 250, 90));
+                    for c in 1..cols {
+                        let x = vid_rect.left() + (c as f32 / cols as f32) * vid_rect.width();
+                        ui.painter().line_segment(
+                            [Pos2::new(x, vid_rect.top()), Pos2::new(x, vid_rect.bottom())],
+                            line_stroke,
+                        );
+                    }
+                    for r in 1..rows {
+                        let y = vid_rect.top() + (r as f32 / rows as f32) * vid_rect.height();
+                        ui.painter().line_segment(
+                            [Pos2::new(vid_rect.left(), y), Pos2::new(vid_rect.right(), y)],
+                            line_stroke,
+                        );
+                    }
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let gx = vid_rect.left() + (c as f32 / cols as f32) * vid_rect.width() + 4.0;
+                            let gy = vid_rect.top() + (r as f32 / rows as f32) * vid_rect.height() + 3.0;
+                            let cx = ((c as f32 + 0.5) * dev_w / cols as f32).round() as i32;
+                            let cy = ((r as f32 + 0.5) * dev_h / rows as f32).round() as i32;
+                            let lbl = format!("{}{} {},{}", (b'A' + c as u8) as char, r + 1, cx, cy);
+                            ui.painter().text(
+                                Pos2::new(gx, gy),
+                                Align2::LEFT_TOP,
+                                lbl,
+                                FontId::monospace(9.5),
+                                Color32::from_rgba_unmultiplied(221, 214, 254, 200),
+                            );
+                        }
+                    }
+                }
+
+                // Spotlight highlight box when user clicks a UX Audit finding in Studio!
+                if let Some(ref issue) = self.highlighted_issue {
+                    if let Some(b) = issue.bounds {
+                        let r = Rect::from_min_max(
+                            Pos2::new(
+                                vid_rect.left() + (b[0] as f32 / dev_w) * vid_rect.width(),
+                                vid_rect.top() + (b[1] as f32 / dev_h) * vid_rect.height(),
+                            ),
+                            Pos2::new(
+                                vid_rect.left() + (b[2] as f32 / dev_w) * vid_rect.width(),
+                                vid_rect.top() + (b[3] as f32 / dev_h) * vid_rect.height(),
+                            ),
+                        );
+                        let col = if issue.severity == "error" {
+                            ACCENT_ROSE
+                        } else {
+                            ACCENT_AMBER
+                        };
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 42),
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(3),
+                            Stroke::new(2.2_f32, col),
+                            StrokeKind::Outside,
+                        );
+                    }
                 }
 
                 if paused {
@@ -806,6 +1789,7 @@ impl eframe::App for NativeMirrorApp {
                             if vid_rect.contains(p) {
                                 if alt_down && self.xray_on {
                                     if let Some(ref n) = self.hovered_node {
+                                        self.pinned_node = Some(n.clone());
                                         let sel = if !n.rid.is_empty() {
                                             format!("rid=\"{}\"", n.rid)
                                         } else if !n.text.is_empty() {
@@ -902,7 +1886,7 @@ impl eframe::App for NativeMirrorApp {
                         );
                         let is_hover = best_idx == Some(i);
                         let col = if is_hover {
-                            Color32::from_rgb(34, 211, 238)
+                            ACCENT_CYAN
                         } else if !n.rid.is_empty() {
                             Color32::from_rgba_unmultiplied(52, 211, 153, 185)
                         } else if (n.flags & 1) != 0 {
@@ -927,7 +1911,7 @@ impl eframe::App for NativeMirrorApp {
                     }
 
                     if let (Some(ref n), Some(p)) = (&self.hovered_node, pointer_pos) {
-                        let mut lines = vec![format!("#{} {}", n.idx, n.cls)];
+                        let mut lines = vec![format!("#{} {}", n.idx, n.cls.rsplit('.').next().unwrap_or(&n.cls))];
                         if !n.rid.is_empty() {
                             lines.push(format!("rid: {}", n.rid));
                         }
@@ -1036,7 +2020,6 @@ impl eframe::App for NativeMirrorApp {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
 
-                            // Status dot + FPS
                             let dot_col = if paused {
                                 Color32::from_rgba_unmultiplied(251, 191, 36, (255.0 * a) as u8)
                             } else {
@@ -1174,17 +2157,17 @@ impl eframe::App for NativeMirrorApp {
                     }
                 }
 
-                // Bottom Toast Pill ("Copied! Press Ctrl+V to paste")
+                // Bottom Toast Pill
                 let toast_now = self.toast_msg.lock().unwrap().clone();
                 if let Some((msg, until)) = toast_now {
                     if Instant::now() < until {
                         ctx.request_repaint_after(Duration::from_millis(120));
                         let galley = ui.painter().layout_no_wrap(
                             msg,
-                            FontId::proportional(12.5),
+                            FontId::proportional(12.0),
                             Color32::from_rgb(238, 242, 247),
                         );
-                        let sz = galley.size() + Vec2::new(26.0, 14.0);
+                        let sz = galley.size() + Vec2::new(24.0, 14.0);
                         let tr = Rect::from_center_size(
                             Pos2::new(avail.center().x, avail.bottom() - 28.0),
                             sz,
@@ -1211,4 +2194,157 @@ impl eframe::App for NativeMirrorApp {
                 }
             });
     }
+}
+
+// ── Reusable Pro Studio Custom UI Primitives (Zero clunky default egui boxes!) ──
+
+fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn draw_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(9.5).color(fg).strong().monospace());
+        });
+}
+
+fn sleek_pill_btn(
+    ui: &mut egui::Ui,
+    text: &str,
+    w: f32,
+    h: f32,
+    bg: Color32,
+    stroke: Color32,
+    fg: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hovered = resp.hovered();
+    let fill = if hovered {
+        Color32::from_rgba_unmultiplied(
+            bg.r().saturating_add(14),
+            bg.g().saturating_add(16),
+            bg.b().saturating_add(22),
+            bg.a().max(42),
+        )
+    } else {
+        bg
+    };
+    let border = if hovered && stroke != Color32::TRANSPARENT {
+        Color32::from_rgba_unmultiplied(stroke.r(), stroke.g(), stroke.b(), stroke.a().saturating_add(45))
+    } else {
+        stroke
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    if border != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.5),
+        if hovered { TXT_PRIMARY } else { fg },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn metric_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    val_col: Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 62.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(9), BG_CARD);
+    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, BORDER_SUBTLE), StrokeKind::Inside);
+    p.text(
+        Pos2::new(rect.left() + 9.0, rect.top() + 8.0),
+        Align2::LEFT_TOP,
+        label,
+        FontId::proportional(9.5),
+        TXT_DIM,
+    );
+    p.text(
+        Pos2::new(rect.left() + 9.0, rect.top() + 23.0),
+        Align2::LEFT_TOP,
+        value,
+        FontId::monospace(15.5),
+        val_col,
+    );
+    p.text(
+        Pos2::new(rect.left() + 9.0, rect.bottom() - 8.0),
+        Align2::LEFT_BOTTOM,
+        sub,
+        FontId::monospace(9.5),
+        TXT_DIM,
+    );
+}
+
+fn render_issue_row(ui: &mut egui::Ui, issue: &UxIssue, pinned: Option<&UxIssue>) -> bool {
+    let is_pinned = pinned
+        .map(|p| p.code == issue.code && p.bounds == issue.bounds)
+        .unwrap_or(false);
+    let col = match issue.severity.as_str() {
+        "error" => ACCENT_ROSE,
+        "warn" => ACCENT_AMBER,
+        _ => ACCENT_CYAN,
+    };
+    let bg = if is_pinned {
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34)
+    } else {
+        BG_INPUT
+    };
+    let stroke = if is_pinned {
+        col
+    } else {
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55)
+    };
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let resp = ui
+                .vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.0, col);
+                        ui.label(
+                            egui::RichText::new(&issue.title)
+                                .size(11.0)
+                                .color(TXT_PRIMARY)
+                                .strong(),
+                        );
+                    });
+                    ui.label(egui::RichText::new(&issue.detail).size(10.0).color(TXT_MUTED));
+                })
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                clicked = true;
+            }
+        });
+    ui.add_space(4.0);
+    clicked
 }

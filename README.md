@@ -8,14 +8,18 @@
 * **Zero-Copy Hardware GPU Video Pipeline (Cross-Platform):**
   * **Windows (0 external DLLs):** Built-in `MediaFoundation` (`CLSID_MSH264DecoderMFT` + `D3D11` NVDEC / QuickSync / VCN) → `ID3D11VideoProcessor` hardware `NV12→RGBA8` color conversion & crop directly inside VRAM → `WGL_NV_DX_interop2` zero-copy OpenGL draw (**0 bytes copied over PCIe during live mirroring**, on-demand `~7 ms` VRAM readback only when pressing `Ctrl+S` or calling MCP `android_observe`).
   * **Linux / macOS / Fallback:** Automatic pluggable `H264Decoder` trait (`OpenH264` + direct GPU OpenGL `NV12`/`I420` BT.601 fragment shader). Override anytime with `DROIDAGENT_SW_DECODE=1` or `DROIDAGENT_NO_GPU_INTEROP=1`.
-* **Native GPU Mirror & AI Studio (`droidagent mirror`):** sleek native GPU window (`eframe`/`egui` + `glow` OpenGL) with **zero browser overhead**, **zero left/right black bars**, and **zero WebCodecs freezes**:
+* **Native GPU Mirror & Pro AI Studio (`droidagent mirror`):** sleek native GPU window (`eframe`/`egui` + `glow` OpenGL) with **zero browser overhead**, **zero left/right black bars**, and **zero WebCodecs freezes**:
   * **100% full-bleed phone by default** (matches `scrcpy` edge-to-edge)
-  * **Dynamic Island floating hover dock** with embedded Google Material Symbols Rounded icons (fades in smoothly when mouse moves near top edge, vanishes when idle)
-  * **1-Click Clipboard Screenshot (`Ctrl+S` or Camera icon):** copies crisp full-res `1080×2340` Android frame straight into your OS clipboard in `~7 ms` — immediately press `Ctrl+V` into Telegram, Slack, Discord, or IDE chat!
-  * **UI X-Ray (`Alt+X`):** emerald/cyan UI node boxes + floating tooltip near cursor + `Alt+Click` copies MCP selector
-  * **Instant 30s H.264 Clip:** dumps last 30 seconds straight from RAM in `< 1 ms`
+  * **Dynamic Island floating hover dock** with embedded Google Material Symbols Rounded icons
+  * **1-Click Clipboard Screenshot (`Ctrl+S`):** copies crisp full-res `1080×2340` frame straight into OS clipboard in `~7 ms`
+  * **Pro AI Studio Drawer (`Tab`) — 3 Segmented Tabs (`Vitals` · `Inspect` · `Live`):**
+    * **1-Click `Copy AI Review` CTA:** captures full Markdown diagnostic packet (App/Game Mode, `gfxinfo` Jank/p95, `meminfo` PSS/Graphics, Thermal, PID-filtered `logcat`, deterministic UX & WCAG contrast audit + saved PNG path) ready to paste (`Ctrl+V`) into Claude / Codex / Antigravity
+    * **1-Click `Motion 2×2` Storyboard:** captures 4 timestamped live frames (`0ms..+960ms`) into one 2×2 contact sheet directly in clipboard — ideal for games & animations
+    * **`Vitals`:** live FPS sparkline chart, Jank% / RAM PSS / p95 frame tiles, crash & jank health pills
+    * **`Inspect`:** UI X-Ray (`Alt+X`), **Game Coordinate Grid (`Alt+G`, `A1..D8`)**, interactive UX Audit list (click any issue to spotlight it directly on the live phone screen!)
+    * **`Live`:** foreground PID-filtered `logcat` (`E/W` / `All` + 1-click Copy) + compact AI Action Timeline
   * **Optional `--web` mode:** `droidagent mirror --web` serves the browser HUD for remote SSH/CI sessions
-* **Native Rust MCP Server (`droidagent mcp` — 18 tools):** zero Python required. Returns **inline base64 JPEG (`type: "image"`)** (`~10–15 ms`) + warm `~4–5 ms` UI tree, semantic actions (`android_tap_element`, `android_type_into`, `android_wait_for`, `android_handle_dialog`, `android_compose_audit`), `policy.toml` guardrails, and `android_save_clip`.
+* **Native Rust MCP Server (`droidagent mcp` — 23 tools):** zero Python required. Flagship **`android_diagnose`** gives AI agents the complete picture for *"check my app / game and tell me what to fix & improve"* in ONE call (auto Game/Canvas vs Compose/Views/Flutter mode, `gfxinfo` + `meminfo` + thermal, PID-filtered `logcat`, deterministic UX & WCAG contrast audit, inline JPEG with auto coordinate grid in Game mode, plus optional 2×2 Motion Storyboard), alongside `android_motion_storyboard`, `android_logcat`, `android_perf_vitals`, `android_ux_audit`, `android_observe`, semantic actions (`android_tap_element`, `android_type_into`, `android_wait_for`, `android_handle_dialog`), `policy.toml` guardrails, and `android_save_clip`.
 
 ---
 
@@ -55,6 +59,7 @@ droidagent bench
 * **`Ctrl+S` (or Camera icon in hover dock):** copy full-res Android screenshot straight to OS clipboard (`Ctrl+V` in any chat!)
 * **`Ctrl+V`:** paste clipboard text directly into the phone
 * **`Alt+X`:** toggle UI X-Ray (`Alt+Click` copies MCP selector)
+* **`Alt+G`:** toggle Game Coordinate Grid (`A1..D8` pixel overlay)
 * **`Alt+P`:** Pause / Resume AI Agent (Human Takeover)
 * **`F11` / `Alt+Enter`:** native Fullscreen (`Esc` exits)
 * **`Tab`:** toggle collapsible AI Studio Drawer (window auto-widens so phone never shrinks)

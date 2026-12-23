@@ -446,4 +446,39 @@ impl AgentRuntime {
             }
         }))
     }
+
+    /// Collect full-picture app/game diagnostic report (AppMode, gfxinfo Jank/p95, meminfo, thermal,
+    /// PID-filtered logcat, deterministic UX & WCAG contrast audit) in ~80-120ms.
+    pub async fn diagnose(&self, hint_pkg: Option<String>, include_ui: bool) -> Result<(crate::diagnostics::DiagnoseReport, Value)> {
+        let ui_tree = if include_ui {
+            self.ui_dump(350, 28).await.unwrap_or_else(|_| json!({}))
+        } else {
+            self.last_ui()
+        };
+        let meta = self.video.meta();
+        let rgba = self.video.grab_rgba_snapshot();
+        let adb = self.session.adb.clone();
+        let serial = self.session.serial.clone();
+        let pkg_hint = hint_pkg.or_else(|| {
+            ui_tree
+                .get("pkg")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        });
+        let ui_clone = ui_tree.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let rgba_ref = rgba.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
+            crate::diagnostics::collect_device_telemetry(
+                &adb,
+                &serial,
+                pkg_hint.as_deref(),
+                &meta,
+                &ui_clone,
+                rgba_ref,
+            )
+        })
+        .await?;
+        Ok((report, ui_tree))
+    }
 }

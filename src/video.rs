@@ -658,6 +658,285 @@ impl VideoHub {
         }
         Ok(out)
     }
+
+    /// Encode latest frame to JPEG, optionally drawing a numbered coordinate grid (for Games/Canvas!).
+    pub fn grab_jpeg_with_grid(
+        &self,
+        quality: u8,
+        max_size: u32,
+        draw_grid: bool,
+    ) -> Result<(Vec<u8>, VideoMeta)> {
+        if !draw_grid {
+            return self.grab_jpeg(quality, max_size);
+        }
+        let (w, h, rgba) = self
+            .grab_rgba_snapshot()
+            .ok_or_else(|| anyhow!("No decoded video frame available yet"))?;
+        let meta = self.meta();
+        let (out_w, out_h) = compute_scaled_size(w, h, max_size);
+        let mut rgb = downscale_rgba_to_rgb(&rgba, w, h, out_w, out_h);
+        draw_coord_grid_rgb(
+            &mut rgb,
+            out_w,
+            out_h,
+            meta.device_width.max(w as u32),
+            meta.device_height.max(h as u32),
+        );
+        let mut jpeg = Vec::with_capacity(65536);
+        let encoder = Encoder::new(&mut jpeg, quality.clamp(15, 95));
+        encoder
+            .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+            .map_err(|e| anyhow!("JPEG encode failed: {e}"))?;
+        Ok((jpeg, meta))
+    }
+
+    /// Capture 4 live frames spaced by `interval_ms` and stitch into a 2x2 timestamped RGBA contact sheet.
+    pub async fn capture_motion_storyboard_rgba(
+        &self,
+        interval_ms: u64,
+        tile_max_dim: u32,
+    ) -> Result<(usize, usize, Vec<u8>, Vec<u64>)> {
+        let step = Duration::from_millis(interval_ms.clamp(120, 1200));
+        let mut frames: Vec<(usize, usize, Vec<u8>, u64)> = Vec::with_capacity(4);
+        let mut fids = Vec::with_capacity(4);
+        let t0 = Instant::now();
+
+        for idx in 0..4 {
+            if idx > 0 {
+                tokio::time::sleep(step).await;
+            }
+            let (w, h, rgba) = self
+                .grab_rgba_snapshot()
+                .ok_or_else(|| anyhow!("No decoded frame available for storyboard"))?;
+            let fid = self.meta().frame_id;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            frames.push((w, h, rgba, elapsed_ms));
+            fids.push(fid);
+        }
+
+        let (fw, fh) = (frames[0].0, frames[0].1);
+        let (tw, th) = compute_scaled_size(fw, fh, tile_max_dim.clamp(240, 960));
+        let gap = 6usize;
+        let out_w = tw * 2 + gap;
+        let out_h = th * 2 + gap;
+        let mut canvas = vec![0u8; out_w * out_h * 4];
+        // Dark slate background for divider lines
+        for px in canvas.chunks_exact_mut(4) {
+            px[0] = 15;
+            px[1] = 20;
+            px[2] = 28;
+            px[3] = 255;
+        }
+
+        for (i, (w, h, rgba, ms)) in frames.into_iter().enumerate() {
+            let ox = (i % 2) * (tw + gap);
+            let oy = (i / 2) * (th + gap);
+            for dy in 0..th {
+                let sy = dy * h / th;
+                let src_row = sy * w * 4;
+                let dst_row = (oy + dy) * out_w * 4 + ox * 4;
+                for dx in 0..tw {
+                    let sx = dx * w / tw;
+                    let s = src_row + sx * 4;
+                    let d = dst_row + dx * 4;
+                    canvas[d] = rgba[s];
+                    canvas[d + 1] = rgba[s + 1];
+                    canvas[d + 2] = rgba[s + 2];
+                    canvas[d + 3] = 255;
+                }
+            }
+            let label = if i == 0 {
+                "#1 0MS".to_string()
+            } else {
+                format!("#{} +{}MS", i + 1, ms)
+            };
+            draw_badge_rgba(&mut canvas, out_w, out_h, ox + 8, oy + 8, &label);
+        }
+
+        Ok((out_w, out_h, canvas, fids))
+    }
+
+    /// Capture 2x2 timestamped Motion Storyboard encoded directly as compact JPEG (~15ms stitch).
+    pub async fn capture_motion_storyboard_jpeg(
+        &self,
+        interval_ms: u64,
+        quality: u8,
+        tile_max_dim: u32,
+    ) -> Result<(Vec<u8>, usize, usize, Vec<u64>)> {
+        let (w, h, rgba, fids) = self
+            .capture_motion_storyboard_rgba(interval_ms, tile_max_dim)
+            .await?;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut jpeg = Vec::with_capacity(96 * 1024);
+        let encoder = Encoder::new(&mut jpeg, quality.clamp(20, 95));
+        encoder
+            .encode(&rgb, w as u16, h as u16, ColorType::Rgb)
+            .map_err(|e| anyhow!("Storyboard JPEG encode failed: {e}"))?;
+        Ok((jpeg, w, h, fids))
+    }
+}
+
+fn downscale_rgba_to_rgb(rgba: &[u8], w: usize, h: usize, out_w: usize, out_h: usize) -> Vec<u8> {
+    let mut rgb = vec![0u8; out_w * out_h * 3];
+    for dy in 0..out_h {
+        let sy = dy * h / out_h;
+        let src_row = sy * w * 4;
+        let dst_row = dy * out_w * 3;
+        for dx in 0..out_w {
+            let sx = dx * w / out_w;
+            let s = src_row + sx * 4;
+            let d = dst_row + dx * 3;
+            rgb[d] = rgba[s];
+            rgb[d + 1] = rgba[s + 1];
+            rgb[d + 2] = rgba[s + 2];
+        }
+    }
+    rgb
+}
+
+fn draw_coord_grid_rgb(rgb: &mut [u8], w: usize, h: usize, dev_w: u32, dev_h: u32) {
+    let cols = 4usize;
+    let rows = 8usize;
+    // Subtle cyan alpha-blended grid lines
+    for c in 1..cols {
+        let x = c * w / cols;
+        for y in 0..h {
+            let p = (y * w + x) * 3;
+            rgb[p] = (rgb[p] as u16 * 65 / 100 + 12) as u8;
+            rgb[p + 1] = (rgb[p + 1] as u16 * 65 / 100 + 74) as u8;
+            rgb[p + 2] = (rgb[p + 2] as u16 * 65 / 100 + 84) as u8;
+        }
+    }
+    for r in 1..rows {
+        let y = r * h / rows;
+        for x in 0..w {
+            let p = (y * w + x) * 3;
+            rgb[p] = (rgb[p] as u16 * 65 / 100 + 12) as u8;
+            rgb[p + 1] = (rgb[p + 1] as u16 * 65 / 100 + 74) as u8;
+            rgb[p + 2] = (rgb[p + 2] as u16 * 65 / 100 + 84) as u8;
+        }
+    }
+    // Cell center labels with device pixel coordinates (e.g. "A1 135,146")
+    for r in 0..rows {
+        for c in 0..cols {
+            let gx = c * w / cols + 4;
+            let gy = r * h / rows + 4;
+            let cx_dev = ((c as f32 + 0.5) * dev_w as f32 / cols as f32).round() as u32;
+            let cy_dev = ((r as f32 + 0.5) * dev_h as f32 / rows as f32).round() as u32;
+            let col_ch = (b'A' + c as u8) as char;
+            let lbl = format!("{}{} {},{}", col_ch, r + 1, cx_dev, cy_dev);
+            draw_badge_rgb(rgb, w, h, gx, gy, &lbl);
+        }
+    }
+}
+
+fn draw_badge_rgba(buf: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, text: &str) {
+    let bw = text.len() * 6 + 8;
+    let bh = 13usize;
+    for dy in 0..bh {
+        let y = y0 + dy;
+        if y >= h {
+            break;
+        }
+        for dx in 0..bw {
+            let x = x0 + dx;
+            if x >= w {
+                break;
+            }
+            let p = (y * w + x) * 4;
+            buf[p] = (buf[p] as u16 * 22 / 100 + 10) as u8;
+            buf[p + 1] = (buf[p + 1] as u16 * 22 / 100 + 14) as u8;
+            buf[p + 2] = (buf[p + 2] as u16 * 22 / 100 + 22) as u8;
+            buf[p + 3] = 255;
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = tiny_glyph(ch);
+        for (ry, row_bits) in glyph.iter().enumerate() {
+            for rx in 0..5 {
+                if (row_bits >> (4 - rx)) & 1 != 0 {
+                    let x = x0 + 4 + ci * 6 + rx;
+                    let y = y0 + 3 + ry;
+                    if x < w && y < h {
+                        let p = (y * w + x) * 4;
+                        buf[p] = 56;
+                        buf[p + 1] = 235;
+                        buf[p + 2] = 245;
+                        buf[p + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_badge_rgb(buf: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, text: &str) {
+    let bw = text.len() * 6 + 6;
+    let bh = 11usize;
+    for dy in 0..bh {
+        let y = y0 + dy;
+        if y >= h {
+            break;
+        }
+        for dx in 0..bw {
+            let x = x0 + dx;
+            if x >= w {
+                break;
+            }
+            let p = (y * w + x) * 3;
+            buf[p] = (buf[p] as u16 * 25 / 100 + 8) as u8;
+            buf[p + 1] = (buf[p + 1] as u16 * 25 / 100 + 12) as u8;
+            buf[p + 2] = (buf[p + 2] as u16 * 25 / 100 + 18) as u8;
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = tiny_glyph(ch);
+        for (ry, row_bits) in glyph.iter().enumerate() {
+            for rx in 0..5 {
+                if (row_bits >> (4 - rx)) & 1 != 0 {
+                    let x = x0 + 3 + ci * 6 + rx;
+                    let y = y0 + 2 + ry;
+                    if x < w && y < h {
+                        let p = (y * w + x) * 3;
+                        buf[p] = 56;
+                        buf[p + 1] = 235;
+                        buf[p + 2] = 245;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compact 5x7 pixel font for crisp storyboard timestamps & coordinate grid labels.
+fn tiny_glyph(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+        _ => [0x00; 7],
+    }
 }
 
 fn compute_scaled_size(w: usize, h: usize, max_size: u32) -> (usize, usize) {

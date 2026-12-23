@@ -1,6 +1,7 @@
 mod adb;
 mod control;
 mod decoder;
+mod diagnostics;
 mod mcp;
 mod native_mirror;
 mod policy;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(
     name = "droidagent",
-    version = "2.1.0",
+    version = "2.3.0",
     about = "Standalone scrcpy-level Native GPU Android Mirror, AI Studio & Semantic MCP Runtime"
 )]
 struct Cli {
@@ -53,7 +54,7 @@ enum Commands {
         #[arg(long)]
         no_open: bool,
     },
-    /// Run native zero-dependency stdio MCP server (18 tools, inline JPEG)
+    /// Run native zero-dependency stdio MCP server (23 tools: AI Diagnose, Motion 2x2, Logcat, Vitals, inline JPEG)
     Mcp,
     /// List connected USB/Wi-Fi devices and emulators
     Devices,
@@ -76,7 +77,7 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Doctor => {
-            println!("droidagent   : v2.1.0 (native Rust GPU mirror + MCP single binary)");
+            println!("droidagent   : v2.3.0 (Zero-Copy GPU mirror + AI Studio + 23-tool MCP)");
             println!("Embedded JAR : {} bytes", adb::SERVER_JAR_BYTES.len());
             match adb::find_adb() {
                 Ok(p) => {
