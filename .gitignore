@@ -1,0 +1,11 @@
+# Copyright 2026 RoboForgeStudios
+# SPDX-License-Identifier: Apache-2.0
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+server/build/
+.venv/
+*.log

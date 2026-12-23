@@ -1,0 +1,5 @@
+# Example policy file for `droidagent` (set DROIDAGENT_POLICY or pass --policy)
+# allow_packages = "com.example.*,com.android.settings"
+deny_packages = "com.bank.*,com.blocked.*"
+confirm_packages = "com.android.vending"
+max_actions_per_minute = 120
