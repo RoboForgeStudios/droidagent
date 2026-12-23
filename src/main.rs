@@ -130,13 +130,12 @@ async fn main() -> Result<()> {
             println!("Shortcuts: Right-click=Back | Middle-click=Home | Wheel=Scroll | Tab=AI Studio | Ctrl+C=Quit");
 
             if !no_open {
-                // Compute sleek native window dimensions matching exact device aspect ratio
-                let win_h = 900u32;
-                let win_w = ((rt.session.width as f64 / rt.session.height.max(1) as f64)
-                    * (win_h - 60) as f64)
-                    .round() as u32
-                    + 36;
-                web::launch_desktop_window(&url, win_w.clamp(380, 1200), win_h, browser);
+                // Fit desktop app window tightly to exact device aspect ratio (zero wasted sidebars!)
+                let content_h = 880.0f64;
+                let content_w = (rt.session.width as f64 / rt.session.height.max(1) as f64) * content_h;
+                let win_w = content_w.round() as u32 + 16; // Windows border compensation
+                let win_h = content_h as u32 + 39;         // Windows titlebar height
+                web::launch_desktop_window(&url, win_w.clamp(340, 1280), win_h, browser);
             }
 
             tokio::signal::ctrl_c().await?;

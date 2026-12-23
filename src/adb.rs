@@ -157,6 +157,13 @@ impl ServerSession {
             }
         };
 
+        // Clean up any orphaned previous droidagent server so UiAutomation slot is free
+        let _ = Command::new(&adb)
+            .args(["-s", &serial, "shell", "pkill -f dev.droidagent.Main 2>/dev/null || true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
         // Write embedded 23 KB server JAR to temp file & push to device
         let tmp_jar = env::temp_dir().join("droidagent-server.jar");
         fs::write(&tmp_jar, SERVER_JAR_BYTES).context("failed to stage droidagent-server.jar")?;
