@@ -2,7 +2,7 @@ use crate::control::AgentRuntime;
 use anyhow::Result;
 use arboard::{Clipboard, ImageData};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, Sense, Stroke,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use serde_json::{json, Value};
@@ -11,6 +11,62 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DRAWER_WIDTH: f32 = 320.0;
+
+// Official Google Material Symbols Rounded (Apache-2.0) + custom app logo (64x64 RGBA PNGs)
+const PNG_APP_ICON: &[u8] = include_bytes!("../assets/icons/app_icon.png");
+const PNG_PAUSE: &[u8] = include_bytes!("../assets/icons/pause.png");
+const PNG_PLAY: &[u8] = include_bytes!("../assets/icons/play_arrow.png");
+const PNG_XRAY: &[u8] = include_bytes!("../assets/icons/grid_view.png");
+const PNG_CAMERA: &[u8] = include_bytes!("../assets/icons/photo_camera.png");
+const PNG_CHECK: &[u8] = include_bytes!("../assets/icons/check.png");
+const PNG_MOVIE: &[u8] = include_bytes!("../assets/icons/movie.png");
+const PNG_FULLSCREEN: &[u8] = include_bytes!("../assets/icons/fullscreen.png");
+const PNG_FULLSCREEN_EXIT: &[u8] = include_bytes!("../assets/icons/fullscreen_exit.png");
+const PNG_STUDIO: &[u8] = include_bytes!("../assets/icons/right_panel_open.png");
+
+fn decode_png_rgba(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().expect("valid embedded png");
+    let mut buf = vec![0u8; reader.output_buffer_size().unwrap_or(64 * 64 * 4)];
+    let info = reader.next_frame(&mut buf).expect("decode png frame");
+    buf.truncate(info.buffer_size());
+    (info.width as usize, info.height as usize, buf)
+}
+
+fn load_icon_tex(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
+    let (w, h, rgba) = decode_png_rgba(bytes);
+    let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    ctx.load_texture(name, img, TextureOptions::LINEAR)
+}
+
+struct DockIcons {
+    pause: TextureHandle,
+    play: TextureHandle,
+    xray: TextureHandle,
+    camera: TextureHandle,
+    check: TextureHandle,
+    movie: TextureHandle,
+    fullscreen: TextureHandle,
+    fullscreen_exit: TextureHandle,
+    studio: TextureHandle,
+}
+
+impl DockIcons {
+    fn load(ctx: &egui::Context) -> Self {
+        Self {
+            pause: load_icon_tex(ctx, "ic_pause", PNG_PAUSE),
+            play: load_icon_tex(ctx, "ic_play", PNG_PLAY),
+            xray: load_icon_tex(ctx, "ic_xray", PNG_XRAY),
+            camera: load_icon_tex(ctx, "ic_camera", PNG_CAMERA),
+            check: load_icon_tex(ctx, "ic_check", PNG_CHECK),
+            movie: load_icon_tex(ctx, "ic_movie", PNG_MOVIE),
+            fullscreen: load_icon_tex(ctx, "ic_fs", PNG_FULLSCREEN),
+            fullscreen_exit: load_icon_tex(ctx, "ic_fs_exit", PNG_FULLSCREEN_EXIT),
+            studio: load_icon_tex(ctx, "ic_studio", PNG_STUDIO),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct UiNode {
@@ -37,13 +93,21 @@ struct GhostMark {
 pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Handle) -> Result<()> {
     let dev_w = rt.session.width.max(360) as f32;
     let dev_h = rt.session.height.max(640) as f32;
-    let init_h = 880.0f32;
+    let init_h = 880.0_f32;
     let init_w = (init_h * (dev_w / dev_h)).round();
+
+    let (iw, ih, irgba) = decode_png_rgba(PNG_APP_ICON);
+    let app_icon = IconData {
+        rgba: irgba,
+        width: iw as u32,
+        height: ih as u32,
+    };
 
     let title = format!("droidagent · {}", rt.session.serial);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
+            .with_icon(Arc::new(app_icon))
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([260.0, 480.0])
             .with_resizable(true),
@@ -55,20 +119,19 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
         "droidagent",
         options,
         Box::new(move |cc| {
-            // Wake native GPU window immediately whenever a new H.264 frame decodes!
             let ctx_clone = cc.egui_ctx.clone();
             rt.video.set_repaint_callback(Box::new(move || {
                 ctx_clone.request_repaint();
             }));
 
-            // Sleek dark studio theme
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = Color32::from_rgb(13, 16, 22);
             visuals.window_fill = Color32::from_rgb(15, 19, 27);
             visuals.extreme_bg_color = Color32::BLACK;
             cc.egui_ctx.set_visuals(visuals);
 
-            Ok(Box::new(NativeMirrorApp::new(rt, tokio_handle)))
+            let icons = DockIcons::load(&cc.egui_ctx);
+            Ok(Box::new(NativeMirrorApp::new(rt, tokio_handle, icons)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Native mirror error: {e}"))?;
@@ -79,13 +142,13 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
 struct NativeMirrorApp {
     rt: Arc<AgentRuntime>,
     tokio: tokio::runtime::Handle,
+    icons: DockIcons,
     texture: Option<TextureHandle>,
     rgba_buf: Vec<u8>,
     last_frame_id: u64,
     tex_w: usize,
     tex_h: usize,
 
-    // Live UI state
     dragging: bool,
     fullscreen: bool,
     drawer_open: bool,
@@ -94,24 +157,22 @@ struct NativeMirrorApp {
     text_input: String,
     dock_alpha: f32,
     dock_show_until: Instant,
+    copied_until: Option<Instant>,
 
-    // Toast feedback
     toast_msg: Arc<Mutex<Option<(String, Instant)>>>,
-
-    // UI X-Ray nodes + Compose hint
     ui_nodes: Arc<Mutex<(String, Option<String>, Vec<UiNode>)>>,
     hovered_node: Option<UiNode>,
 
-    // Ghost cursor & HUD events
     marks: Vec<GhostMark>,
     last_event_seq: u64,
 }
 
 impl NativeMirrorApp {
-    fn new(rt: Arc<AgentRuntime>, tokio: tokio::runtime::Handle) -> Self {
+    fn new(rt: Arc<AgentRuntime>, tokio: tokio::runtime::Handle, icons: DockIcons) -> Self {
         Self {
             rt,
             tokio,
+            icons,
             texture: None,
             rgba_buf: Vec::new(),
             last_frame_id: 0,
@@ -125,6 +186,7 @@ impl NativeMirrorApp {
             text_input: String::new(),
             dock_alpha: 1.0,
             dock_show_until: Instant::now() + Duration::from_millis(2200),
+            copied_until: None,
             toast_msg: Arc::new(Mutex::new(None)),
             ui_nodes: Arc::new(Mutex::new((String::new(), None, Vec::new()))),
             hovered_node: None,
@@ -137,9 +199,9 @@ impl NativeMirrorApp {
         *self.toast_msg.lock().unwrap() = Some((msg.into(), Instant::now() + Duration::from_secs(2)));
     }
 
-    fn copy_screenshot_to_clipboard(&self) {
+    fn copy_screenshot_to_clipboard(&mut self) {
         if self.rgba_buf.is_empty() || self.tex_w == 0 || self.tex_h == 0 {
-            self.show_toast("Waiting for first video frame...");
+            self.show_toast("Waiting for video frame...");
             return;
         }
         let img = ImageData {
@@ -148,10 +210,10 @@ impl NativeMirrorApp {
             bytes: Cow::Owned(self.rgba_buf.clone()),
         };
         match Clipboard::new().and_then(|mut cb| cb.set_image(img)) {
-            Ok(()) => self.show_toast(format!(
-                "Screenshot copied ({}×{}) — Ctrl+V to paste",
-                self.tex_w, self.tex_h
-            )),
+            Ok(()) => {
+                self.copied_until = Some(Instant::now() + Duration::from_millis(1400));
+                self.show_toast("Copied! Press Ctrl+V to paste");
+            }
             Err(e) => self.show_toast(format!("Clipboard error: {e}")),
         }
     }
@@ -175,7 +237,7 @@ impl NativeMirrorApp {
                             let _ = cb.set_text(path.display().to_string());
                         }
                         self.show_toast(format!(
-                            "Saved 30s clip ({:.1} KB) — path copied",
+                            "Saved 30s clip ({:.0} KB) — path copied",
                             bytes.len() as f64 / 1024.0
                         ));
                     }
@@ -336,7 +398,6 @@ impl NativeMirrorApp {
 
 impl eframe::App for NativeMirrorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 1. Upload latest H.264-decoded frame directly to GPU texture (zero-alloc buffer reuse!)
         if let Some((fid, w, h)) = self.rt.video.copy_latest_rgba(self.last_frame_id, &mut self.rgba_buf) {
             self.last_frame_id = fid;
             self.tex_w = w;
@@ -356,9 +417,8 @@ impl eframe::App for NativeMirrorApp {
         let dev_h = meta.device_height.max(self.tex_h as u32).max(1) as f32;
         let paused = self.rt.is_paused();
 
-        // 2. Global keyboard shortcuts (when text box in Studio isn't focused)
-        let wants_kb = ctx.wants_keyboard_input();
-        if !wants_kb {
+        // Global shortcuts
+        if !ctx.wants_keyboard_input() {
             let mut copy_shot = false;
             let mut toggle_studio = false;
             let mut toggle_fs = false;
@@ -441,7 +501,7 @@ impl eframe::App for NativeMirrorApp {
             }
         }
 
-        // 3. Optional right-hand AI Studio Drawer
+        // Studio Drawer
         if self.drawer_open {
             egui::SidePanel::right("studio_drawer")
                 .exact_width(DRAWER_WIDTH)
@@ -450,7 +510,7 @@ impl eframe::App for NativeMirrorApp {
                     egui::Frame::new()
                         .fill(Color32::from_rgb(14, 17, 23))
                         .inner_margin(egui::Margin::same(12))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20))),
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20))),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -466,14 +526,13 @@ impl eframe::App for NativeMirrorApp {
                             ui.weak(format!("{}×{}", dev_w as u32, dev_h as u32));
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
 
-                    // Compose Audit Hint if detected
                     let (pkg, hint, _) = self.ui_nodes.lock().unwrap().clone();
                     if let Some(h) = hint {
                         egui::Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(251, 191, 36, 26))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 85)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 85)))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(8.0)
                             .show(ui, |ui| {
@@ -485,18 +544,19 @@ impl eframe::App for NativeMirrorApp {
                     // Device controls card
                     egui::Frame::new()
                         .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.weak("DEVICE");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.weak(pkg);
+                                    ui.add(egui::Label::new(egui::RichText::new(pkg).weak().size(11.0)).truncate());
                                 });
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                 if ui.button("Back").clicked() {
                                     self.send_key(json!("back"));
                                 }
@@ -516,7 +576,10 @@ impl eframe::App for NativeMirrorApp {
                                     self.tokio.spawn(async move {
                                         let msg = match rt.handle_dialog("allow", true).await {
                                             Ok(r) if r.get("detected").and_then(|v| v.as_bool()) == Some(true) => {
-                                                format!("Handled: {}", r.get("matched_text").and_then(|v| v.as_str()).unwrap_or("dialog"))
+                                                format!(
+                                                    "Handled: {}",
+                                                    r.get("matched_text").and_then(|v| v.as_str()).unwrap_or("dialog")
+                                                )
                                             }
                                             Ok(_) => "No permission dialog detected".into(),
                                             Err(e) => format!("Dialog error: {e}"),
@@ -528,10 +591,11 @@ impl eframe::App for NativeMirrorApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 56.0).max(120.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.text_input)
-                                        .desired_width(210.0)
-                                        .hint_text("Type text & press Enter..."),
+                                        .desired_width(w)
+                                        .hint_text("Type text & Enter..."),
                                 );
                                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 if (ui.button("Send").clicked() || enter) && !self.text_input.is_empty() {
@@ -548,7 +612,7 @@ impl eframe::App for NativeMirrorApp {
                     // UI X-Ray Inspector Card
                     egui::Frame::new()
                         .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
@@ -574,45 +638,54 @@ impl eframe::App for NativeMirrorApp {
                                 }
                                 ui.weak(format!("bounds: {:?}", n.bounds));
                             } else {
-                                ui.weak("Toggle UI X-Ray and hover phone. Alt+Click copies selector.");
+                                ui.weak("Toggle UI X-Ray (Alt+X) and hover phone. Alt+Click copies selector.");
                             }
                         });
 
                     ui.add_space(6.0);
 
-                    // Live Action Timeline
+                    // Action Timeline fills remaining height cleanly
                     egui::Frame::new()
                         .fill(Color32::from_rgb(21, 26, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(10.0)
                         .show(ui, |ui| {
+                            ui.set_min_height((ui.available_height() - 4.0).max(120.0));
                             ui.weak("ACTION TIMELINE");
                             ui.add_space(4.0);
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                for ev in self.rt.recent_events().into_iter().rev().take(35) {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.colored_label(Color32::from_rgb(34, 211, 238), &ev.kind);
-                                        let detail = match ev.kind.as_str() {
-                                            "tap" => format!(
-                                                "({},{}) {}",
-                                                ev.data.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
-                                                ev.data.get("y").and_then(|v| v.as_i64()).unwrap_or(0),
-                                                ev.data.get("label").and_then(|v| v.as_str()).unwrap_or("")
-                                            ),
-                                            "launch" => ev.data.get("package").and_then(|v| v.as_str()).unwrap_or("").into(),
-                                            "key" => ev.data.get("key").map(|v| v.to_string()).unwrap_or_default(),
-                                            _ => ev.data.get("reason").or_else(|| ev.data.get("serial")).and_then(|v| v.as_str()).unwrap_or("").into(),
-                                        };
-                                        ui.monospace(detail);
-                                    });
-                                }
-                            });
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for ev in self.rt.recent_events().into_iter().rev().take(40) {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.colored_label(Color32::from_rgb(34, 211, 238), &ev.kind);
+                                            let detail = match ev.kind.as_str() {
+                                                "tap" => format!(
+                                                    "({},{}) {}",
+                                                    ev.data.get("x").and_then(|v| v.as_i64()).unwrap_or(0),
+                                                    ev.data.get("y").and_then(|v| v.as_i64()).unwrap_or(0),
+                                                    ev.data.get("label").and_then(|v| v.as_str()).unwrap_or("")
+                                                ),
+                                                "launch" => ev.data.get("package").and_then(|v| v.as_str()).unwrap_or("").into(),
+                                                "key" => ev.data.get("key").map(|v| v.to_string()).unwrap_or_default(),
+                                                _ => ev
+                                                    .data
+                                                    .get("reason")
+                                                    .or_else(|| ev.data.get("serial"))
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("")
+                                                    .into(),
+                                            };
+                                            ui.monospace(detail);
+                                        });
+                                    }
+                                });
                         });
                 });
         }
 
-        // 4. 100% Full-Bleed Edge-to-Edge Phone CentralPanel (ZERO padding, ZERO black bars!)
+        // 100% Full-bleed edge-to-edge phone stage
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(0.0))
             .show(ctx, |ui| {
@@ -625,7 +698,6 @@ impl eframe::App for NativeMirrorApp {
                 };
                 let vid_rect = Rect::from_center_size(avail.center(), Vec2::new(vid_w, vid_h));
 
-                // Draw crisp GPU texture edge-to-edge
                 if let Some(ref tex) = self.texture {
                     ui.painter().image(
                         tex.id(),
@@ -643,25 +715,23 @@ impl eframe::App for NativeMirrorApp {
                     );
                 }
 
-                // Subtle amber inner border ONLY when AI agent is explicitly paused
                 if paused {
                     ui.painter().rect_stroke(
                         vid_rect,
                         CornerRadius::ZERO,
-                        Stroke::new(2.0, Color32::from_rgba_unmultiplied(251, 191, 36, 220)),
+                        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 220)),
                         StrokeKind::Inside,
                     );
                 }
 
-                // Compute hover state for Dynamic Island dock BEFORE capturing phone clicks!
                 let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                 let near_top = pointer_pos
-                    .map(|p| avail.contains(p) && (p.y - avail.top()) <= 62.0)
+                    .map(|p| avail.contains(p) && (p.y - avail.top()) <= 64.0)
                     .unwrap_or(false);
                 if near_top {
                     self.dock_show_until = Instant::now() + Duration::from_millis(1200);
                 }
-                let dock_target = if Instant::now() < self.dock_show_until { 1.0 } else { 0.0 };
+                let dock_target = if Instant::now() < self.dock_show_until { 1.0_f32 } else { 0.0_f32 };
                 if (self.dock_alpha - dock_target).abs() > 0.01 {
                     self.dock_alpha += (dock_target - self.dock_alpha) * 0.25;
                     ctx.request_repaint();
@@ -671,12 +741,11 @@ impl eframe::App for NativeMirrorApp {
 
                 let dock_rect = Rect::from_center_size(
                     Pos2::new(avail.center().x, avail.top() + 26.0),
-                    Vec2::new(296.0, 34.0),
+                    Vec2::new(288.0, 36.0),
                 );
                 let pointer_over_dock = self.dock_alpha > 0.2
                     && pointer_pos.map(|p| dock_rect.expand(4.0).contains(p)).unwrap_or(false);
 
-                // Direct scrcpy-level phone touch / drag / scroll / right-click=Back / middle=Home
                 let phone_resp = ui.interact(vid_rect, ui.id().with("phone_stage"), Sense::click_and_drag());
                 let to_dev = |p: Pos2| -> (f64, f64) {
                     let nx = ((p.x - vid_rect.left()) / vid_rect.width()).clamp(0.0, 1.0);
@@ -692,7 +761,6 @@ impl eframe::App for NativeMirrorApp {
                         self.send_key(json!("home"));
                     }
 
-                    // Smooth mouse wheel scroll
                     if phone_resp.hovered() {
                         let scroll = ctx.input(|i| i.smooth_scroll_delta);
                         if scroll.x.abs() > 0.5 || scroll.y.abs() > 0.5 {
@@ -708,7 +776,6 @@ impl eframe::App for NativeMirrorApp {
                         }
                     }
 
-                    // Continuous zero-latency pointer down / move / up
                     let (prim_down, prim_released, alt_down) = ctx.input(|i| {
                         (
                             i.pointer.primary_pressed(),
@@ -777,7 +844,7 @@ impl eframe::App for NativeMirrorApp {
                     }
                 }
 
-                // 5. UI X-Ray overlay + Floating Tooltip right near cursor
+                // UI X-Ray overlay + floating hover tooltip
                 self.hovered_node = None;
                 if self.xray_on {
                     let nodes = self.ui_nodes.lock().unwrap().2.clone();
@@ -837,7 +904,7 @@ impl eframe::App for NativeMirrorApp {
                         ui.painter().rect_stroke(
                             r,
                             CornerRadius::ZERO,
-                            Stroke::new(if is_hover { 2.0 } else { 1.0 }, col),
+                            Stroke::new(if is_hover { 2.0_f32 } else { 1.0_f32 }, col),
                             StrokeKind::Inside,
                         );
                     }
@@ -879,14 +946,14 @@ impl eframe::App for NativeMirrorApp {
                         ui.painter().rect_stroke(
                             tip_rect,
                             CornerRadius::same(8),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 120)),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 120)),
                             StrokeKind::Inside,
                         );
                         ui.painter().galley(tip_rect.min + Vec2::new(8.0, 6.0), galley, Color32::WHITE);
                     }
                 }
 
-                // 6. Smooth 60 FPS Ghost Cursor overlays
+                // 60 FPS Ghost Cursor
                 if !self.marks.is_empty() {
                     ctx.request_repaint();
                     for m in &self.marks {
@@ -903,15 +970,15 @@ impl eframe::App for NativeMirrorApp {
                         );
                         if !m.is_swipe {
                             let rad = 8.0 + t * 26.0;
-                            ui.painter().circle_stroke(p1, rad, Stroke::new(2.0, col));
+                            ui.painter().circle_stroke(p1, rad, Stroke::new(2.0_f32, col));
                             if !m.human {
                                 ui.painter().line_segment(
                                     [Pos2::new(p1.x - rad * 0.55, p1.y), Pos2::new(p1.x + rad * 0.55, p1.y)],
-                                    Stroke::new(1.8, col),
+                                    Stroke::new(1.8_f32, col),
                                 );
                                 ui.painter().line_segment(
                                     [Pos2::new(p1.x, p1.y - rad * 0.55), Pos2::new(p1.x, p1.y + rad * 0.55)],
-                                    Stroke::new(1.8, col),
+                                    Stroke::new(1.8_f32, col),
                                 );
                             }
                         } else {
@@ -919,23 +986,39 @@ impl eframe::App for NativeMirrorApp {
                                 vid_rect.left() + (m.x2 / dev_w) * vid_rect.width(),
                                 vid_rect.top() + (m.y2 / dev_h) * vid_rect.height(),
                             );
-                            ui.painter().line_segment([p1, p2], Stroke::new(2.5, col));
+                            ui.painter().line_segment([p1, p2], Stroke::new(2.5_f32, col));
                         }
                     }
                 }
 
-                // 7. Dynamic Island Floating Hover Capsule (hidden when idle!)
+                // Dynamic Island Floating Hover Capsule with crisp Google Material Icons!
+                let copied_now = self
+                    .copied_until
+                    .map(|u| Instant::now() < u)
+                    .unwrap_or(false);
+                if copied_now {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+
                 if self.dock_alpha > 0.03 {
                     let a = self.dock_alpha;
-                    let bg = Color32::from_rgba_unmultiplied(15, 19, 27, (224.0 * a) as u8);
-                    let border = Color32::from_rgba_unmultiplied(255, 255, 255, (38.0 * a) as u8);
-                    ui.painter().rect_filled(dock_rect, CornerRadius::same(17), bg);
-                    ui.painter().rect_stroke(dock_rect, CornerRadius::same(17), Stroke::new(1.0, border), StrokeKind::Inside);
+                    let bg = Color32::from_rgba_unmultiplied(14, 18, 26, (232.0 * a) as u8);
+                    let border = Color32::from_rgba_unmultiplied(255, 255, 255, (36.0 * a) as u8);
+                    ui.painter().rect_filled(dock_rect, CornerRadius::same(18), bg);
+                    ui.painter().rect_stroke(dock_rect, CornerRadius::same(18), Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
-                    let dock_ui_rect = dock_rect.shrink2(Vec2::new(8.0, 3.0));
+                    let dock_ui_rect = dock_rect.shrink2(Vec2::new(9.0, 3.0));
+                    let mut clicked_pause = false;
+                    let mut clicked_xray = false;
+                    let mut clicked_shot = false;
+                    let mut clicked_clip = false;
+                    let mut clicked_fs = false;
+                    let mut clicked_studio = false;
+
                     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(dock_ui_rect), |ui| {
                         ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = 3.0;
+
                             // Status dot + FPS
                             let dot_col = if paused {
                                 Color32::from_rgba_unmultiplied(251, 191, 36, (255.0 * a) as u8)
@@ -948,90 +1031,156 @@ impl eframe::App for NativeMirrorApp {
                                 Color32::from_rgba_unmultiplied(165, 178, 196, (255.0 * a) as u8),
                                 format!("{:.0} fps", meta.fps),
                             );
+                            ui.add_space(2.0);
                             ui.separator();
+                            ui.add_space(2.0);
 
-                            let pill_btn = |ui: &mut egui::Ui, label: &str, tip: &str, active: bool, warn: bool| -> bool {
-                                let fill = if warn {
-                                    Color32::from_rgba_unmultiplied(251, 191, 36, (52.0 * a) as u8)
-                                } else if active {
-                                    Color32::from_rgba_unmultiplied(34, 211, 238, (52.0 * a) as u8)
+                            let icon_btn = |ui: &mut egui::Ui, tex: &TextureHandle, tip: &str, tint: Color32, bg_fill: Color32| -> bool {
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(29.0, 28.0), Sense::click());
+                                let hovered = resp.hovered();
+                                let fill = if bg_fill != Color32::TRANSPARENT {
+                                    bg_fill
+                                } else if hovered {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (28.0 * a) as u8)
                                 } else {
                                     Color32::TRANSPARENT
                                 };
-                                let txt_col = if warn {
-                                    Color32::from_rgba_unmultiplied(251, 191, 36, (255.0 * a) as u8)
-                                } else if active {
-                                    Color32::from_rgba_unmultiplied(34, 211, 238, (255.0 * a) as u8)
+                                if fill != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+                                }
+                                let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.5));
+                                let final_tint = if hovered && bg_fill == Color32::TRANSPARENT {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a) as u8)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(226, 232, 240, (255.0 * a) as u8)
+                                    tint
                                 };
-                                ui.add(
-                                    egui::Button::new(egui::RichText::new(label).size(12.0).color(txt_col))
-                                        .fill(fill)
-                                        .frame(true)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(12))
-                                        .min_size(Vec2::new(28.0, 24.0)),
-                                )
-                                .on_hover_text(tip)
-                                .clicked()
+                                ui.painter().image(
+                                    tex.id(),
+                                    icon_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    final_tint,
+                                );
+                                resp.on_hover_text(tip).clicked()
                             };
 
-                            if pill_btn(ui, if paused { "▶" } else { "⏸" }, "Pause / Resume AI (Alt+P)", false, paused) {
-                                if paused {
-                                    self.rt.resume();
-                                    self.show_toast("AI Agent resumed");
-                                } else {
-                                    self.rt.pause("manual");
-                                    self.show_toast("AI Agent paused");
-                                }
+                            let idle_tint = Color32::from_rgba_unmultiplied(203, 213, 225, (255.0 * a) as u8);
+                            let cyan_tint = Color32::from_rgba_unmultiplied(34, 211, 238, (255.0 * a) as u8);
+                            let cyan_bg = Color32::from_rgba_unmultiplied(34, 211, 238, (46.0 * a) as u8);
+                            let amber_tint = Color32::from_rgba_unmultiplied(251, 191, 36, (255.0 * a) as u8);
+                            let amber_bg = Color32::from_rgba_unmultiplied(251, 191, 36, (50.0 * a) as u8);
+                            let green_tint = Color32::from_rgba_unmultiplied(52, 211, 153, (255.0 * a) as u8);
+                            let green_bg = Color32::from_rgba_unmultiplied(52, 211, 153, (46.0 * a) as u8);
+
+                            if icon_btn(
+                                ui,
+                                if paused { &self.icons.play } else { &self.icons.pause },
+                                if paused { "Resume AI Agent (Alt+P)" } else { "Pause AI Agent (Alt+P)" },
+                                if paused { amber_tint } else { idle_tint },
+                                if paused { amber_bg } else { Color32::TRANSPARENT },
+                            ) {
+                                clicked_pause = true;
                             }
-                            if pill_btn(ui, "⊞", "UI X-Ray & Compose testTag Inspector (Alt+X)", self.xray_on, false) {
-                                self.xray_on = !self.xray_on;
-                                if self.xray_on {
-                                    self.trigger_refresh_ui(ctx);
-                                }
+                            if icon_btn(
+                                ui,
+                                &self.icons.xray,
+                                "UI X-Ray & Compose testTag Inspector (Alt+X)",
+                                if self.xray_on { cyan_tint } else { idle_tint },
+                                if self.xray_on { cyan_bg } else { Color32::TRANSPARENT },
+                            ) {
+                                clicked_xray = true;
                             }
-                            if pill_btn(ui, "📋", "Copy crisp screenshot to clipboard (Ctrl+S -> Ctrl+V)", false, false) {
-                                self.copy_screenshot_to_clipboard();
+                            if icon_btn(
+                                ui,
+                                if copied_now { &self.icons.check } else { &self.icons.camera },
+                                "Copy Screenshot (Ctrl+S -> Ctrl+V)",
+                                if copied_now { green_tint } else { idle_tint },
+                                if copied_now { green_bg } else { Color32::TRANSPARENT },
+                            ) {
+                                clicked_shot = true;
                             }
-                            if pill_btn(ui, "⏺", "Save last 30s H.264 clip from RAM", false, false) {
-                                self.save_clip_30s();
+                            if icon_btn(
+                                ui,
+                                &self.icons.movie,
+                                "Save last 30s H.264 clip from RAM",
+                                idle_tint,
+                                Color32::TRANSPARENT,
+                            ) {
+                                clicked_clip = true;
                             }
-                            if pill_btn(ui, "⛶", "Fullscreen (F11 / Alt+Enter)", self.fullscreen, false) {
-                                self.toggle_fullscreen(ctx);
+                            if icon_btn(
+                                ui,
+                                if self.fullscreen { &self.icons.fullscreen_exit } else { &self.icons.fullscreen },
+                                "Fullscreen (F11)",
+                                if self.fullscreen { cyan_tint } else { idle_tint },
+                                if self.fullscreen { cyan_bg } else { Color32::TRANSPARENT },
+                            ) {
+                                clicked_fs = true;
                             }
-                            if pill_btn(ui, "◧", "AI Studio Drawer (Tab)", self.drawer_open, false) {
-                                self.toggle_drawer(ctx);
+                            if icon_btn(
+                                ui,
+                                &self.icons.studio,
+                                "AI Studio Panel (Tab)",
+                                if self.drawer_open { cyan_tint } else { idle_tint },
+                                if self.drawer_open { cyan_bg } else { Color32::TRANSPARENT },
+                            ) {
+                                clicked_studio = true;
                             }
                         });
                     });
+
+                    if clicked_pause {
+                        if paused {
+                            self.rt.resume();
+                            self.show_toast("AI Agent resumed");
+                        } else {
+                            self.rt.pause("manual");
+                            self.show_toast("AI Agent paused");
+                        }
+                    }
+                    if clicked_xray {
+                        self.xray_on = !self.xray_on;
+                        if self.xray_on {
+                            self.trigger_refresh_ui(ctx);
+                        }
+                    }
+                    if clicked_shot {
+                        self.copy_screenshot_to_clipboard();
+                    }
+                    if clicked_clip {
+                        self.save_clip_30s();
+                    }
+                    if clicked_fs {
+                        self.toggle_fullscreen(ctx);
+                    }
+                    if clicked_studio {
+                        self.toggle_drawer(ctx);
+                    }
                 }
 
-                // 8. Sleek Toast Pill at bottom
+                // Bottom Toast Pill ("Copied! Press Ctrl+V to paste")
                 let toast_now = self.toast_msg.lock().unwrap().clone();
                 if let Some((msg, until)) = toast_now {
                     if Instant::now() < until {
                         ctx.request_repaint_after(Duration::from_millis(120));
                         let galley = ui.painter().layout_no_wrap(
                             msg,
-                            FontId::proportional(12.0),
+                            FontId::proportional(12.5),
                             Color32::from_rgb(238, 242, 247),
                         );
-                        let sz = galley.size() + Vec2::new(24.0, 12.0);
+                        let sz = galley.size() + Vec2::new(26.0, 14.0);
                         let tr = Rect::from_center_size(
-                            Pos2::new(avail.center().x, avail.bottom() - 26.0),
+                            Pos2::new(avail.center().x, avail.bottom() - 28.0),
                             sz,
                         );
                         ui.painter().rect_filled(
                             tr,
                             CornerRadius::same(16),
-                            Color32::from_rgba_unmultiplied(14, 17, 23, 240),
+                            Color32::from_rgba_unmultiplied(14, 18, 26, 242),
                         );
                         ui.painter().rect_stroke(
                             tr,
                             CornerRadius::same(16),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(34, 211, 238, 120)),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(52, 211, 153, 150)),
                             StrokeKind::Inside,
                         );
                         ui.painter().galley(

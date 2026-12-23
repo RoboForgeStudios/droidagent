@@ -591,6 +591,7 @@ dependencies = [
  "futures-util",
  "jpeg-encoder",
  "openh264",
+ "png",
  "serde",
  "serde_json",
  "tokio",
