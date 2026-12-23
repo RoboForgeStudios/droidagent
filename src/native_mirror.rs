@@ -1577,11 +1577,11 @@ impl NativeMirrorApp {
                     }),
             )
             .show(ctx, |ui| {
-                // Floating smoked-obsidian translucent pill container (pure black glass, zero blue tint!)
+                // Floating smoked-obsidian translucent pill container (pure black glass, black border!)
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(6, 6, 8, 196))
+                    .fill(Color32::from_rgba_unmultiplied(6, 6, 8, 212))
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 22)))
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 6,
@@ -1767,7 +1767,7 @@ impl NativeMirrorApp {
                                 let ph_rect = Rect::from_center_size(fr.center(), Vec2::new(8.5, 13.5));
                                 ui.painter().rect_stroke(ph_rect, CornerRadius::same(2), Stroke::new(1.2_f32, f_col), StrokeKind::Inside);
                                 ui.painter().circle_filled(Pos2::new(ph_rect.center().x, ph_rect.top() + 2.4), 0.9, f_col);
-                                if f_resp.on_hover_text("Toggle Samsung Galaxy Frame (Alt+B)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                if f_resp.on_hover_text("Toggle Phone Silhouette (Alt+B)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     do_frame = true;
                                 }
 
@@ -1834,7 +1834,7 @@ impl NativeMirrorApp {
         if do_frame {
             self.phone_frame = !self.phone_frame;
             self.show_toast(if self.phone_frame {
-                "Galaxy Phone Silhouette: ON"
+                "Phone Silhouette: ON"
             } else {
                 "Borderless Screen Only"
             });
@@ -2034,9 +2034,9 @@ impl eframe::App for NativeMirrorApp {
             if toggle_frame {
                 self.phone_frame = !self.phone_frame;
                 self.show_toast(if self.phone_frame {
-                    "Galaxy Phone Frame: ON"
+                    "Phone Silhouette: ON"
                 } else {
-                    "Full-Bleed Edge-to-Edge"
+                    "Borderless Screen Only"
                 });
             }
         }
