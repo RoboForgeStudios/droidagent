@@ -1,10 +1,12 @@
 use crate::control::AgentRuntime;
+use crate::yuv_gl::YuvGlRenderer;
 use anyhow::Result;
 use arboard::{Clipboard, ImageData};
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, IconData, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    self, Align2, Color32, ColorImage, CornerRadius, FontId, IconData, PaintCallback, Pos2, Rect,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
+use eframe::egui_glow;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -124,6 +126,21 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
                 ctx_clone.request_repaint();
             }));
 
+            let rt_kf = rt.clone();
+            let th_kf = tokio_handle.clone();
+            rt.video.set_keyframe_callback(Box::new(move || {
+                let r = rt_kf.clone();
+                th_kf.spawn(async move {
+                    r.request_keyframe().await;
+                });
+            }));
+
+            let gl = cc
+                .gl
+                .as_ref()
+                .expect("eframe glow OpenGL context required");
+            let yuv_gl = Arc::new(Mutex::new(YuvGlRenderer::new(gl)));
+
             let mut visuals = egui::Visuals::dark();
             visuals.panel_fill = Color32::from_rgb(13, 16, 22);
             visuals.window_fill = Color32::from_rgb(15, 19, 27);
@@ -131,7 +148,7 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
             cc.egui_ctx.set_visuals(visuals);
 
             let icons = DockIcons::load(&cc.egui_ctx);
-            Ok(Box::new(NativeMirrorApp::new(rt, tokio_handle, icons)))
+            Ok(Box::new(NativeMirrorApp::new(rt, tokio_handle, icons, yuv_gl)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Native mirror error: {e}"))?;
@@ -143,11 +160,7 @@ struct NativeMirrorApp {
     rt: Arc<AgentRuntime>,
     tokio: tokio::runtime::Handle,
     icons: DockIcons,
-    texture: Option<TextureHandle>,
-    rgba_buf: Vec<u8>,
-    last_frame_id: u64,
-    tex_w: usize,
-    tex_h: usize,
+    yuv_gl: Arc<Mutex<YuvGlRenderer>>,
 
     dragging: bool,
     fullscreen: bool,
@@ -168,16 +181,17 @@ struct NativeMirrorApp {
 }
 
 impl NativeMirrorApp {
-    fn new(rt: Arc<AgentRuntime>, tokio: tokio::runtime::Handle, icons: DockIcons) -> Self {
+    fn new(
+        rt: Arc<AgentRuntime>,
+        tokio: tokio::runtime::Handle,
+        icons: DockIcons,
+        yuv_gl: Arc<Mutex<YuvGlRenderer>>,
+    ) -> Self {
         Self {
             rt,
             tokio,
             icons,
-            texture: None,
-            rgba_buf: Vec::new(),
-            last_frame_id: 0,
-            tex_w: 1080,
-            tex_h: 2340,
+            yuv_gl,
             dragging: false,
             fullscreen: false,
             drawer_open: false,
@@ -200,14 +214,14 @@ impl NativeMirrorApp {
     }
 
     fn copy_screenshot_to_clipboard(&mut self) {
-        if self.rgba_buf.is_empty() || self.tex_w == 0 || self.tex_h == 0 {
+        let Some((w, h, rgba)) = self.rt.video.grab_rgba_snapshot() else {
             self.show_toast("Waiting for video frame...");
             return;
-        }
+        };
         let img = ImageData {
-            width: self.tex_w,
-            height: self.tex_h,
-            bytes: Cow::Owned(self.rgba_buf.clone()),
+            width: w,
+            height: h,
+            bytes: Cow::Owned(rgba),
         };
         match Clipboard::new().and_then(|mut cb| cb.set_image(img)) {
             Ok(()) => {
@@ -397,24 +411,17 @@ impl NativeMirrorApp {
 }
 
 impl eframe::App for NativeMirrorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some((fid, w, h)) = self.rt.video.copy_latest_rgba(self.last_frame_id, &mut self.rgba_buf) {
-            self.last_frame_id = fid;
-            self.tex_w = w;
-            self.tex_h = h;
-            let image = ColorImage::from_rgba_unmultiplied([w, h], &self.rgba_buf);
-            match &mut self.texture {
-                Some(tex) => tex.set(image, TextureOptions::LINEAR),
-                None => {
-                    self.texture = Some(ctx.load_texture("phone_video", image, TextureOptions::LINEAR));
-                }
-            }
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl {
+            self.yuv_gl.lock().unwrap().destroy(gl);
         }
+    }
 
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_events_to_ghost();
         let meta = self.rt.video.meta();
-        let dev_w = meta.device_width.max(self.tex_w as u32).max(1) as f32;
-        let dev_h = meta.device_height.max(self.tex_h as u32).max(1) as f32;
+        let dev_w = meta.device_width.max(self.rt.session.width).max(1) as f32;
+        let dev_h = meta.device_height.max(self.rt.session.height).max(1) as f32;
         let paused = self.rt.is_paused();
 
         // Global shortcuts
@@ -698,13 +705,16 @@ impl eframe::App for NativeMirrorApp {
                 };
                 let vid_rect = Rect::from_center_size(avail.center(), Vec2::new(vid_w, vid_h));
 
-                if let Some(ref tex) = self.texture {
-                    ui.painter().image(
-                        tex.id(),
-                        vid_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                if meta.frame_id > 0 {
+                    let yuv_gl = self.yuv_gl.clone();
+                    let video = self.rt.video.clone();
+                    let cb = egui_glow::CallbackFn::new(move |_info, painter| {
+                        yuv_gl.lock().unwrap().paint(painter.gl(), &video);
+                    });
+                    ui.painter().add(PaintCallback {
+                        rect: vid_rect,
+                        callback: Arc::new(cb),
+                    });
                 } else {
                     ui.painter().text(
                         avail.center(),

@@ -5,6 +5,7 @@ mod native_mirror;
 mod policy;
 mod video;
 mod web;
+mod yuv_gl;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -167,15 +168,13 @@ fn main() -> Result<()> {
                 let first_frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 println!("connect={connect_ms:.1}ms | first_decoded_frame={first_frame_ms:.1}ms (ok={got})");
 
-                // Benchmark YUV420 -> RGBA8 conversion for native GPU upload
-                let mut rgba = Vec::new();
+                // Benchmark on-demand RGBA8 snapshot (used only for Ctrl+S clipboard copy)
                 let t_rgba = Instant::now();
-                let res = rt.video.copy_latest_rgba(0, &mut rgba);
+                let res = rt.video.grab_rgba_snapshot();
                 println!(
-                    "native GPU RGBA8 convert: {:.2}ms (ok={}, {} bytes)",
+                    "clipboard RGBA8 snapshot (on-demand): {:.2}ms (ok={})",
                     t_rgba.elapsed().as_secs_f64() * 1000.0,
-                    res.is_some(),
-                    rgba.len()
+                    res.is_some()
                 );
 
                 let t_u0 = Instant::now();

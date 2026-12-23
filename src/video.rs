@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use jpeg_encoder::{ColorType, Encoder};
-use openh264::decoder::Decoder;
+use openh264::decoder::{Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
+use openh264::OpenH264API;
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, BufReader};
@@ -17,7 +19,7 @@ pub const FLAG_CONFIG: u8 = 1;
 pub const FLAG_KEYFRAME: u8 = 2;
 
 const RING_MAX_SECONDS: u64 = 30;
-const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
+const RING_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DIFF_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,19 +65,21 @@ struct StreamCache {
     meta: VideoMeta,
 }
 
-type RepaintCb = Box<dyn Fn() + Send + Sync>;
+type NotifyCb = Box<dyn Fn() + Send + Sync>;
 
 pub struct VideoHub {
     cache: Arc<Mutex<StreamCache>>,
     decoded: Arc<Mutex<Option<LatestDecoded>>>,
-    repaint_cb: Arc<Mutex<Option<RepaintCb>>>,
+    repaint_cb: Arc<Mutex<Option<NotifyCb>>>,
+    keyframe_cb: Arc<Mutex<Option<NotifyCb>>>,
+    diff_enabled: Arc<AtomicBool>,
     ws_tx: broadcast::Sender<Bytes>,
     frame_notify: watch::Sender<u64>,
 }
 
 impl VideoHub {
     pub fn start(video_port: u16, init_w: u32, init_h: u32) -> Arc<Self> {
-        let (ws_tx, _) = broadcast::channel::<Bytes>(512);
+        let (ws_tx, _) = broadcast::channel::<Bytes>(256);
         let (frame_notify, _) = watch::channel::<u64>(0);
 
         let cache = Arc::new(Mutex::new(StreamCache {
@@ -97,17 +101,24 @@ impl VideoHub {
             },
         }));
         let decoded: Arc<Mutex<Option<LatestDecoded>>> = Arc::new(Mutex::new(None));
-        let repaint_cb: Arc<Mutex<Option<RepaintCb>>> = Arc::new(Mutex::new(None));
+        let repaint_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
+        let keyframe_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
+        let diff_enabled = Arc::new(AtomicBool::new(false));
+        let queued_nals = Arc::new(AtomicUsize::new(0));
 
-        // Dedicated OpenH264 decode thread -> feeds native GPU mirror (zero browser!) + AI frames
+        // Dedicated OpenH264 decode thread with ZERO backlog drift!
         let (dec_tx, dec_rx) = std::sync::mpsc::channel::<(u8, Bytes)>();
         {
             let decoded_ref = decoded.clone();
             let cache_ref = cache.clone();
             let repaint_ref = repaint_cb.clone();
+            let keyframe_ref = keyframe_cb.clone();
+            let diff_flag = diff_enabled.clone();
+            let q_depth = queued_nals.clone();
             let notify = frame_notify.clone();
             std::thread::spawn(move || {
-                let mut decoder = match Decoder::new() {
+                let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
+                let mut decoder = match Decoder::with_api_config(OpenH264API::from_source(), cfg) {
                     Ok(d) => d,
                     Err(e) => {
                         eprintln!("OpenH264 decoder init failed: {e:?}");
@@ -116,8 +127,33 @@ impl VideoHub {
                 };
                 let mut prev_luma: Option<Vec<u8>> = None;
                 let mut frame_id: u64 = 0;
+                let mut skipping_to_key = false;
+                let mut last_kf_req = Instant::now() - Duration::from_secs(5);
 
-                while let Ok((_flags, nal)) = dec_rx.recv() {
+                while let Ok((flags, nal)) = dec_rx.recv() {
+                    let rem = q_depth.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+
+                    // Prevent 30-second queue buildup completely! If software decode ever
+                    // falls > 10 frames behind a 60 FPS burst, jump cleanly to the next IDR.
+                    if (flags & FLAG_CONFIG) == 0 {
+                        if rem > 10 && !skipping_to_key {
+                            skipping_to_key = true;
+                            if last_kf_req.elapsed() > Duration::from_millis(500) {
+                                last_kf_req = Instant::now();
+                                if let Some(ref cb) = *keyframe_ref.lock().unwrap() {
+                                    cb();
+                                }
+                            }
+                        }
+                        if skipping_to_key {
+                            if (flags & FLAG_KEYFRAME) != 0 {
+                                skipping_to_key = false;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+
                     if let Ok(Some(yuv)) = decoder.decode(&nal) {
                         let (w, h) = yuv.dimensions();
                         if w == 0 || h == 0 {
@@ -128,32 +164,37 @@ impl VideoHub {
                         let u_plane = yuv.u();
                         let v_plane = yuv.v();
 
-                        // Fast 64x64 luma diff straight from Y plane
-                        let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
-                        let mut diff_px = 0usize;
-                        for dy in 0..DIFF_SIZE {
-                            let sy = dy * h / DIFF_SIZE;
-                            let row_off = sy * y_stride;
-                            for dx in 0..DIFF_SIZE {
-                                let sx = dx * w / DIFF_SIZE;
-                                let val = y_plane[row_off + sx];
-                                let idx = dy * DIFF_SIZE + dx;
-                                small[idx] = val;
-                                if let Some(ref prev) = prev_luma {
-                                    if (prev[idx] as i16 - val as i16).abs() > 12 {
-                                        diff_px += 1;
+                        // Only run 64x64 luma diff when an AI/MCP settle check needs it
+                        let ratio = if diff_flag.load(Ordering::Relaxed) {
+                            let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
+                            let mut diff_px = 0usize;
+                            for dy in 0..DIFF_SIZE {
+                                let sy = dy * h / DIFF_SIZE;
+                                let row_off = sy * y_stride;
+                                for dx in 0..DIFF_SIZE {
+                                    let sx = dx * w / DIFF_SIZE;
+                                    let val = y_plane[row_off + sx];
+                                    let idx = dy * DIFF_SIZE + dx;
+                                    small[idx] = val;
+                                    if let Some(ref prev) = prev_luma {
+                                        if (prev[idx] as i16 - val as i16).abs() > 12 {
+                                            diff_px += 1;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        let ratio = if prev_luma.is_some() {
-                            diff_px as f32 / (DIFF_SIZE * DIFF_SIZE) as f32
+                            let r = if prev_luma.is_some() {
+                                diff_px as f32 / (DIFF_SIZE * DIFF_SIZE) as f32
+                            } else {
+                                1.0
+                            };
+                            prev_luma = Some(small);
+                            r
                         } else {
-                            1.0
+                            0.0
                         };
-                        prev_luma = Some(small);
-                        frame_id += 1;
 
+                        frame_id += 1;
                         let now = Instant::now();
                         {
                             let mut d = decoded_ref.lock().unwrap();
@@ -211,11 +252,13 @@ impl VideoHub {
             cache: cache.clone(),
             decoded,
             repaint_cb,
+            keyframe_cb,
+            diff_enabled,
             ws_tx: ws_tx.clone(),
             frame_notify,
         });
 
-        // Async reader task for dual-socket H.264 stream (256 KB BufReader = minimal syscalls)
+        let q_depth_tx = queued_nals;
         tokio::spawn(async move {
             let tcp = loop {
                 match TcpStream::connect(("127.0.0.1", video_port)).await {
@@ -263,7 +306,9 @@ impl VideoHub {
                         c.sps_pps_packet = None;
                         c.latest_gop.clear();
                     }
-                    let _ = ws_tx.send(frozen);
+                    if ws_tx.receiver_count() > 0 {
+                        let _ = ws_tx.send(frozen);
+                    }
                 } else if ptype == PKT_FRAME {
                     let mut fhdr = [0u8; 13];
                     if stream.read_exact(&mut fhdr).await.is_err() {
@@ -279,36 +324,51 @@ impl VideoHub {
                         break;
                     }
 
-                    let mut ws_pkt = BytesMut::with_capacity(14 + len);
-                    ws_pkt.put_u8(PKT_FRAME);
-                    ws_pkt.put_slice(&fhdr);
-                    ws_pkt.put_slice(&payload);
-                    let ws_bytes = ws_pkt.freeze();
+                    let has_ws = ws_tx.receiver_count() > 0;
+                    let ws_bytes = if has_ws || (flags & FLAG_CONFIG) != 0 {
+                        let mut ws_pkt = BytesMut::with_capacity(14 + len);
+                        ws_pkt.put_u8(PKT_FRAME);
+                        ws_pkt.put_slice(&fhdr);
+                        ws_pkt.put_slice(&payload);
+                        Some(ws_pkt.freeze())
+                    } else {
+                        None
+                    };
                     let raw_bytes = Bytes::from(payload);
 
-                    // 1. Feed native OpenH264 decoder immediately
+                    // 1. Feed native OpenH264 decoder with depth tracking
+                    q_depth_tx.fetch_add(1, Ordering::Relaxed);
                     let _ = dec_tx.send((flags, raw_bytes.clone()));
 
                     // 2. Broadcast to optional --web WebSocket clients
-                    if ws_tx.receiver_count() > 0 {
-                        let _ = ws_tx.send(ws_bytes.clone());
+                    if has_ws {
+                        if let Some(ref wb) = ws_bytes {
+                            let _ = ws_tx.send(wb.clone());
+                        }
                     }
 
-                    // 3. Update SPS/PPS, latest GOP, 30s RAM ring buffer & telemetry
+                    // 3. Compact 8 MB ring buffer & telemetry (zero duplicate GOP when native-only!)
                     stat_frames += 1;
                     stat_bytes += len;
                     let now = Instant::now();
                     let mut c = cache.lock().unwrap();
                     if (flags & FLAG_CONFIG) != 0 {
-                        c.sps_pps_packet = Some(ws_bytes);
+                        c.sps_pps_packet = ws_bytes;
                         c.sps_pps_raw = raw_bytes.to_vec();
                     } else {
-                        if (flags & FLAG_KEYFRAME) != 0 {
+                        if has_ws {
+                            if (flags & FLAG_KEYFRAME) != 0 {
+                                c.latest_gop.clear();
+                            }
+                            if let Some(wb) = ws_bytes {
+                                if c.latest_gop.len() < 120 {
+                                    c.latest_gop.push(wb);
+                                }
+                            }
+                        } else if !c.latest_gop.is_empty() {
                             c.latest_gop.clear();
                         }
-                        if c.latest_gop.len() < 180 {
-                            c.latest_gop.push(ws_bytes);
-                        }
+
                         c.ring_bytes += raw_bytes.len();
                         c.ring.push_back(RingPacket {
                             ts: now,
@@ -342,8 +402,35 @@ impl VideoHub {
         hub
     }
 
-    pub fn set_repaint_callback(&self, cb: RepaintCb) {
+    pub fn set_repaint_callback(&self, cb: NotifyCb) {
         *self.repaint_cb.lock().unwrap() = Some(cb);
+    }
+
+    pub fn set_keyframe_callback(&self, cb: NotifyCb) {
+        *self.keyframe_cb.lock().unwrap() = Some(cb);
+    }
+
+    /// Zero-copy read access to the latest YUV420 planes for direct GPU shader upload.
+    pub fn with_latest_yuv<F>(&self, last_fid: u64, f: F)
+    where
+        F: FnOnce(u64, usize, usize, usize, usize, usize, &[u8], &[u8], &[u8]),
+    {
+        let guard = self.decoded.lock().unwrap();
+        if let Some(ref d) = *guard {
+            if d.frame_id != last_fid && d.width > 0 && d.height > 0 {
+                f(
+                    d.frame_id,
+                    d.width,
+                    d.height,
+                    d.y_stride,
+                    d.u_stride,
+                    d.v_stride,
+                    &d.y,
+                    &d.u,
+                    &d.v,
+                );
+            }
+        }
     }
 
     pub fn subscribe(&self) -> (Vec<Bytes>, broadcast::Receiver<Bytes>) {
@@ -375,77 +462,54 @@ impl VideoHub {
     }
 
     pub async fn wait_stable(&self, quiet_ms: u64, timeout_ms: u64) -> (bool, u64) {
+        self.diff_enabled.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let quiet = Duration::from_millis(quiet_ms);
+        let mut result = (false, 0);
         while Instant::now() < deadline {
             if let Some(ref d) = *self.decoded.lock().unwrap() {
                 if d.last_change_at.elapsed() >= quiet {
-                    return (true, d.frame_id);
+                    result = (true, d.frame_id);
+                    break;
                 }
+                result.1 = d.frame_id;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let fid = self
-            .decoded
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|d| d.frame_id)
-            .unwrap_or(0);
-        (false, fid)
+        self.diff_enabled.store(false, Ordering::Relaxed);
+        result
     }
 
-    /// Zero-allocation YUV420 (BT.601 limited range) -> RGBA8 conversion into caller's buffer.
-    /// Returns `Some((frame_id, width, height))` only if a newer frame than `last_fid` exists.
-    pub fn copy_latest_rgba(&self, last_fid: u64, dst: &mut Vec<u8>) -> Option<(u64, usize, usize)> {
+    /// On-demand RGBA8 snapshot (used ONLY when copying a screenshot to the clipboard via Ctrl+S!).
+    pub fn grab_rgba_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
         let guard = self.decoded.lock().unwrap();
         let d = guard.as_ref()?;
-        if d.frame_id == last_fid {
-            return None;
-        }
         let w = d.width;
         let h = d.height;
-        let needed = w * h * 4;
-        if dst.len() != needed {
-            dst.resize(needed, 255);
-        }
-
-        // Fast integer BT.601 limited-range YUV420 -> RGBA8 (~2 ms for 1080x2340 in --release)
+        let mut dst = vec![255u8; w * h * 4];
         let ys = d.y_stride;
         let us = d.u_stride;
         let vs = d.v_stride;
-        let y_buf = &d.y;
-        let u_buf = &d.u;
-        let v_buf = &d.v;
-
         for row in 0..h {
-            let y_row = &y_buf[row * ys..row * ys + w];
-            let uv_row_idx = row >> 1;
-            let u_row = &u_buf[uv_row_idx * us..uv_row_idx * us + ((w + 1) >> 1)];
-            let v_row = &v_buf[uv_row_idx * vs..uv_row_idx * vs + ((w + 1) >> 1)];
+            let y_row = &d.y[row * ys..row * ys + w];
+            let uv_row = row >> 1;
+            let u_row = &d.u[uv_row * us..uv_row * us + ((w + 1) >> 1)];
+            let v_row = &d.v[uv_row * vs..uv_row * vs + ((w + 1) >> 1)];
             let out_row = &mut dst[row * w * 4..(row + 1) * w * 4];
-
             for col in 0..w {
                 let c = (y_row[col] as i32 - 16).max(0) * 298;
                 let cb = u_row[col >> 1] as i32 - 128;
                 let cr = v_row[col >> 1] as i32 - 128;
-
-                let r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
-
                 let p = col * 4;
-                out_row[p] = r;
-                out_row[p + 1] = g;
-                out_row[p + 2] = b;
-                out_row[p + 3] = 255;
+                out_row[p] = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                out_row[p + 1] = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                out_row[p + 2] = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
             }
         }
-
-        Some((d.frame_id, w, h))
+        Some((w, h, dst))
     }
 
-    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~8-12ms, zero device round-trip!).
+    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~10ms, zero device round-trip!).
     pub fn grab_jpeg(&self, quality: u8, max_size: u32) -> Result<(Vec<u8>, VideoMeta)> {
         let (w, h, ys, us, vs, y_buf, u_buf, v_buf, fid, ratio) = {
             let guard = self.decoded.lock().unwrap();
@@ -504,7 +568,6 @@ impl VideoHub {
         Ok((jpeg, meta))
     }
 
-    /// Dump last `seconds` of keyframe-aligned Annex-B H.264 straight from RAM (< 1 ms!).
     pub fn export_clip_h264(&self, seconds: u64) -> Result<Vec<u8>> {
         let c = self.cache.lock().unwrap();
         let cutoff = Instant::now() - Duration::from_secs(seconds.clamp(1, RING_MAX_SECONDS));
