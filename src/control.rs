@@ -33,6 +33,7 @@ pub struct AgentRuntime {
     conn: AsyncMutex<CtrlConn>,
     next_id: AtomicU64,
     paused: AtomicBool,
+    disconnected: AtomicBool,
     event_seq: AtomicU64,
     events: Mutex<VecDeque<HudEvent>>,
     last_ui: Mutex<Value>,
@@ -73,6 +74,7 @@ impl AgentRuntime {
             }),
             next_id: AtomicU64::new(1),
             paused: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
             event_seq: AtomicU64::new(0),
             events: Mutex::new(VecDeque::with_capacity(128)),
             last_ui: Mutex::new(json!({})),
@@ -93,6 +95,10 @@ impl AgentRuntime {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Relaxed) || !self.video.is_stream_alive()
     }
 
     pub fn pause(&self, reason: &str) -> Value {
@@ -166,12 +172,25 @@ impl AgentRuntime {
         line.push('\n');
 
         let mut c = self.conn.lock().await;
-        c.writer.write_all(line.as_bytes()).await?;
-        c.writer.flush().await?;
+        if let Err(e) = c.writer.write_all(line.as_bytes()).await {
+            self.disconnected.store(true, Ordering::Relaxed);
+            return Err(e.into());
+        }
+        if let Err(e) = c.writer.flush().await {
+            self.disconnected.store(true, Ordering::Relaxed);
+            return Err(e.into());
+        }
 
         let mut resp_line = String::new();
-        let n = c.reader.read_line(&mut resp_line).await?;
+        let n = match c.reader.read_line(&mut resp_line).await {
+            Ok(n) => n,
+            Err(e) => {
+                self.disconnected.store(true, Ordering::Relaxed);
+                return Err(e.into());
+            }
+        };
         if n == 0 {
+            self.disconnected.store(true, Ordering::Relaxed);
             return Err(anyhow!("Control socket closed"));
         }
         let val: Value = serde_json::from_str(&resp_line)?;
@@ -477,7 +496,7 @@ impl AgentRuntime {
     /// PID-filtered logcat, deterministic UX & WCAG contrast audit) in ~80-120ms.
     pub async fn diagnose(&self, hint_pkg: Option<String>, include_ui: bool) -> Result<(crate::diagnostics::DiagnoseReport, Value)> {
         let mut ui_tree = if include_ui {
-            self.ui_dump(350, 28).await.unwrap_or_else(|_| json!({}))
+            self.ui_dump(350, 28).await?
         } else {
             self.last_ui()
         };
@@ -485,20 +504,18 @@ impl AgentRuntime {
         let rgba = self.video.grab_rgba_snapshot();
         let adb = self.session.adb.clone();
         let serial = self.session.serial.clone();
-        let pkg_hint = hint_pkg.clone().or_else(|| {
-            ui_tree
-                .get("pkg")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        });
+        let explicit_pkg = hint_pkg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         let ui_clone = ui_tree.clone();
         let mut report = tokio::task::spawn_blocking(move || {
             let rgba_ref = rgba.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
             crate::diagnostics::collect_device_telemetry(
                 &adb,
                 &serial,
-                pkg_hint.as_deref(),
+                explicit_pkg.as_deref(),
                 &meta,
                 &ui_clone,
                 rgba_ref,

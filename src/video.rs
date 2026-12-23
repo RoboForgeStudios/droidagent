@@ -69,6 +69,7 @@ pub struct VideoHub {
     repaint_cb: Arc<Mutex<Option<NotifyCb>>>,
     keyframe_cb: Arc<Mutex<Option<NotifyCb>>>,
     diff_enabled: Arc<AtomicBool>,
+    stream_alive: Arc<AtomicBool>,
     ws_tx: broadcast::Sender<Bytes>,
     frame_notify: watch::Sender<u64>,
 }
@@ -103,6 +104,7 @@ impl VideoHub {
         let repaint_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
         let keyframe_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
         let diff_enabled = Arc::new(AtomicBool::new(false));
+        let stream_alive = Arc::new(AtomicBool::new(true));
         let queued_nals = Arc::new(AtomicUsize::new(0));
 
         // Dedicated Hardware/Fallback H.264 decode thread (zero backlog drift!)
@@ -225,11 +227,13 @@ impl VideoHub {
             repaint_cb,
             keyframe_cb,
             diff_enabled,
+            stream_alive: stream_alive.clone(),
             ws_tx: ws_tx.clone(),
             frame_notify,
         });
 
         let q_depth_tx = queued_nals;
+        let alive_flag = stream_alive;
         tokio::spawn(async move {
             let tcp = loop {
                 match TcpStream::connect(("127.0.0.1", video_port)).await {
@@ -365,9 +369,14 @@ impl VideoHub {
                     }
                 }
             }
+            alive_flag.store(false, Ordering::Relaxed);
         });
 
         hub
+    }
+
+    pub fn is_stream_alive(&self) -> bool {
+        self.stream_alive.load(Ordering::Relaxed)
     }
 
     #[cfg(windows)]

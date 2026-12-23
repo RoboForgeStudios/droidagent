@@ -1,6 +1,6 @@
 [package]
 name = "droidagent"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-DLL native GPU Android mirror, floating Phone Silhouette, AI Studio & 23-tool semantic MCP server"

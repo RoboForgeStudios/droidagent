@@ -216,15 +216,25 @@ fi"#
         sections.entry(cur).or_default().push(line);
     }
 
-    // 1. Focus package + Activity
-    let (mut pkg, activity) = parse_focus(sections.get("FOCUS").map(|v| v.as_slice()).unwrap_or(&[]));
-    if pkg.is_empty() {
-        pkg = ui_tree
+    // 1. Focus package + Activity (respect explicit `hint_pkg` override over mCurrentFocus!)
+    let (focus_pkg, focus_activity) =
+        parse_focus(sections.get("FOCUS").map(|v| v.as_slice()).unwrap_or(&[]));
+    let pkg = if !safe_pkg.is_empty() {
+        safe_pkg.clone()
+    } else if !focus_pkg.is_empty() {
+        focus_pkg.clone()
+    } else {
+        ui_tree
             .get("pkg")
             .and_then(|v| v.as_str())
-            .unwrap_or(&safe_pkg)
-            .to_string();
-    }
+            .unwrap_or("")
+            .to_string()
+    };
+    let activity = if !safe_pkg.is_empty() && !focus_pkg.is_empty() && focus_pkg != safe_pkg {
+        String::new()
+    } else {
+        focus_activity
+    };
 
     // 2. Environment (DPI, Dark mode, Locale)
     let env_lines = sections.get("ENV").map(|v| v.as_slice()).unwrap_or(&[]);
@@ -825,6 +835,11 @@ pub fn run_ux_audit(
     let mut low_contrast = 0usize;
     let mut clipped = 0usize;
     let mut clickable_boxes: Vec<([i32; 4], String)> = Vec::new();
+    let scroll_boxes: Vec<[i32; 4]> = nodes
+        .iter()
+        .filter(|n| (n.flags & 2) != 0 && (n.bounds[2] - n.bounds[0]) > 20 && (n.bounds[3] - n.bounds[1]) > 20)
+        .map(|n| n.bounds)
+        .collect();
 
     for n in nodes {
         let [l, t, r, b] = n.bounds;
@@ -839,7 +854,26 @@ pub fn run_ux_audit(
         let sel = make_selector(n);
 
         // 2. Small touch target (< 44dp on either axis vs 48dp Material guideline)
-        if clickable && (w_dp < 44.0 || h_dp < 44.0) && w_dp > 6.0 && h_dp > 6.0 && small_targets < 4 {
+        // Skip items clipped to a thin sliver at a scrollable container or screen edge (e.g. scrolling under TopAppBar).
+        let is_scroll_clipped_sliver = (w_dp < 24.0 || h_dp < 24.0)
+            && (t <= 6
+                || b >= dev_h - 6
+                || l <= 6
+                || r >= dev_w - 6
+                || scroll_boxes.iter().any(|s| {
+                    is_contained_in(n.bounds, *s, 8)
+                        && ((t - s[1]).abs() <= 8
+                            || (b - s[3]).abs() <= 8
+                            || (l - s[0]).abs() <= 8
+                            || (r - s[2]).abs() <= 8)
+                }));
+        if clickable
+            && !is_scroll_clipped_sliver
+            && (w_dp < 44.0 || h_dp < 44.0)
+            && w_dp > 6.0
+            && h_dp > 6.0
+            && small_targets < 4
+        {
             small_targets += 1;
             issues.push(UxIssue {
                 severity: "warn".into(),
@@ -929,12 +963,15 @@ pub fn run_ux_audit(
         }
     }
 
-    // 7. Overlapping clickable controls (excluding parent-child containment)
+    // 7. Overlapping clickable controls (excluding parent-child nested actions like `⋮` inside a book card!)
     let mut overlaps = 0usize;
     'outer: for i in 0..clickable_boxes.len() {
         for j in (i + 1)..clickable_boxes.len() {
             let a = clickable_boxes[i].0;
             let b = clickable_boxes[j].0;
+            if is_contained_in(a, b, 10) || is_contained_in(b, a, 10) {
+                continue;
+            }
             let ix1 = a[0].max(b[0]);
             let iy1 = a[1].max(b[1]);
             let ix2 = a[2].min(b[2]);
@@ -944,14 +981,19 @@ pub fn run_ux_audit(
                 let area_a = (a[2] - a[0]) as i64 * (a[3] - a[1]) as i64;
                 let area_b = (b[2] - b[0]) as i64 * (b[3] - b[1]) as i64;
                 let min_a = area_a.min(area_b).max(1);
-                // Ignore clean parent-child containment (> 92% contained)
-                if inter * 100 / min_a > 35 && inter * 100 / min_a < 92 {
+                let max_a = area_a.max(area_b).max(1);
+                let pct = inter * 100 / min_a;
+                // Ignore clean nested-action buttons (e.g. overflow icon inside a card >= 2x larger with >= 82% overlap)
+                if pct >= 82 && max_a >= min_a * 2 {
+                    continue;
+                }
+                if pct > 35 && pct < 88 {
                     overlaps += 1;
                     issues.push(UxIssue {
                         severity: "warn".into(),
                         code: "overlapping_clickables".into(),
                         title: "Overlapping clickable controls".into(),
-                        detail: format!("{} overlaps {} ({}% area).", clickable_boxes[i].1, clickable_boxes[j].1, inter * 100 / min_a),
+                        detail: format!("{} overlaps {} ({}% area).", clickable_boxes[i].1, clickable_boxes[j].1, pct),
                         bounds: Some([ix1, iy1, ix2, iy2]),
                         selector: Some(clickable_boxes[i].1.clone()),
                     });
@@ -986,25 +1028,44 @@ pub fn run_ux_audit(
                 let area_b = box_area(b.bounds);
                 let pct = inter * 100 / area_a.min(area_b).max(1);
                 if pct >= 18 {
+                    let fab_on_scroll = is_bottom_right_fab_text(a, nodes, dev_w, dev_h)
+                        && scroll_boxes.iter().any(|s| is_contained_in(b.bounds, *s, 8))
+                        || is_bottom_right_fab_text(b, nodes, dev_w, dev_h)
+                            && scroll_boxes.iter().any(|s| is_contained_in(a.bounds, *s, 8));
                     text_overlaps += 1;
                     reported_text_pairs.push(ix);
                     issues.push(UxIssue {
-                        severity: "warn".into(),
-                        code: "text_overlap".into(),
-                        title: format!(
-                            "Overlapping text: \"{}\" × \"{}\"",
-                            truncate_str(&a.text, 20),
-                            truncate_str(&b.text, 20)
-                        ),
-                        detail: format!(
-                            "Text \"{}\" collides with \"{}\" ({pct}% overlap) at [{},{},{},{}].",
-                            truncate_str(&a.text, 32),
-                            truncate_str(&b.text, 32),
-                            ix[0],
-                            ix[1],
-                            ix[2],
-                            ix[3]
-                        ),
+                        severity: if fab_on_scroll { "info".into() } else { "warn".into() },
+                        code: if fab_on_scroll { "fab_over_scrollable".into() } else { "text_overlap".into() },
+                        title: if fab_on_scroll {
+                            format!(
+                                "FAB sits over scrollable text: \"{}\" × \"{}\"",
+                                truncate_str(&a.text, 18),
+                                truncate_str(&b.text, 18)
+                            )
+                        } else {
+                            format!(
+                                "Overlapping text: \"{}\" × \"{}\"",
+                                truncate_str(&a.text, 20),
+                                truncate_str(&b.text, 20)
+                            )
+                        },
+                        detail: if fab_on_scroll {
+                            format!(
+                                "Floating button text overlaps scrollable item ({pct}% overlap) at [{},{},{},{}] — verify bottom contentPadding.",
+                                ix[0], ix[1], ix[2], ix[3]
+                            )
+                        } else {
+                            format!(
+                                "Text \"{}\" collides with \"{}\" ({pct}% overlap) at [{},{},{},{}].",
+                                truncate_str(&a.text, 32),
+                                truncate_str(&b.text, 32),
+                                ix[0],
+                                ix[1],
+                                ix[2],
+                                ix[3]
+                            )
+                        },
                         bounds: Some(ix),
                         selector: Some(make_selector(a)),
                     });
@@ -1036,6 +1097,9 @@ pub fn run_ux_audit(
         } else {
             make_selector(btn)
         };
+        let is_bottom_right_fab =
+            btn.bounds[3] > (dev_h * 72 / 100) && btn.bounds[2] > (dev_w * 72 / 100);
+        let mut reported_for_btn = 0usize;
         for txt in &text_nodes {
             if txt.idx == btn.idx || (txt.flags & 1) != 0 {
                 continue;
@@ -1052,29 +1116,62 @@ pub fn run_ux_audit(
                     if reported_text_pairs.iter().any(|r| *r == ix) {
                         continue;
                     }
+                    // Standard Material 3 bottom-right FAB floating over a scrollable list is often intentional
+                    // (only warn if unlabeled/static, otherwise emit a single low-noise `info` check for bottom contentPadding).
+                    let txt_in_scroll = scroll_boxes
+                        .iter()
+                        .any(|s| is_contained_in(txt.bounds, *s, 8));
+                    let is_labeled_fab_over_list = is_bottom_right_fab
+                        && txt_in_scroll
+                        && (!btn.text.is_empty() || !btn.desc.is_empty() || descendant_label(btn, nodes).is_some());
+                    if is_labeled_fab_over_list && reported_for_btn >= 1 {
+                        continue;
+                    }
                     fab_overlaps += 1;
+                    reported_for_btn += 1;
                     issues.push(UxIssue {
-                        severity: "warn".into(),
+                        severity: if is_labeled_fab_over_list { "info".into() } else { "warn".into() },
                         code: "clickable_obscures_text".into(),
-                        title: format!(
-                            "Clickable {} overlaps \"{}\"",
-                            btn_label,
-                            truncate_str(&txt.text, 24)
-                        ),
-                        detail: format!(
-                            "{} at [{},{},{},{}] obscures {}% of text \"{}\" at [{},{},{},{}].",
-                            btn_label,
-                            btn.bounds[0],
-                            btn.bounds[1],
-                            btn.bounds[2],
-                            btn.bounds[3],
-                            pct,
-                            truncate_str(&txt.text, 36),
-                            txt.bounds[0],
-                            txt.bounds[1],
-                            txt.bounds[2],
-                            txt.bounds[3]
-                        ),
+                        title: if is_labeled_fab_over_list {
+                            format!(
+                                "FAB {} sits over scrollable text \"{}\"",
+                                btn_label,
+                                truncate_str(&txt.text, 22)
+                            )
+                        } else {
+                            format!(
+                                "Clickable {} overlaps \"{}\"",
+                                btn_label,
+                                truncate_str(&txt.text, 24)
+                            )
+                        },
+                        detail: if is_labeled_fab_over_list {
+                            format!(
+                                "Floating {} at [{},{},{},{}] covers {}% of scrollable text \"{}\" — verify list has bottom contentPadding.",
+                                btn_label,
+                                btn.bounds[0],
+                                btn.bounds[1],
+                                btn.bounds[2],
+                                btn.bounds[3],
+                                pct,
+                                truncate_str(&txt.text, 32)
+                            )
+                        } else {
+                            format!(
+                                "{} at [{},{},{},{}] obscures {}% of text \"{}\" at [{},{},{},{}].",
+                                btn_label,
+                                btn.bounds[0],
+                                btn.bounds[1],
+                                btn.bounds[2],
+                                btn.bounds[3],
+                                pct,
+                                truncate_str(&txt.text, 36),
+                                txt.bounds[0],
+                                txt.bounds[1],
+                                txt.bounds[2],
+                                txt.bounds[3]
+                            )
+                        },
                         bounds: Some(ix),
                         selector: Some(make_selector(btn)),
                     });
@@ -1194,6 +1291,20 @@ fn is_contained_in(inner: [i32; 4], outer: [i32; 4], tol: i32) -> bool {
         && inner[1] >= outer[1] - tol
         && inner[2] <= outer[2] + tol
         && inner[3] <= outer[3] + tol
+}
+
+fn is_bottom_right_fab_text(n: &ParsedNode, nodes: &[ParsedNode], dev_w: i32, dev_h: i32) -> bool {
+    let is_br = |b: [i32; 4]| {
+        let w = b[2] - b[0];
+        let h = b[3] - b[1];
+        b[3] > (dev_h * 72 / 100) && b[2] > (dev_w * 72 / 100) && w < (dev_w * 80 / 100) && h < (dev_h / 4)
+    };
+    if (n.flags & 1) != 0 && is_br(n.bounds) {
+        return true;
+    }
+    nodes
+        .iter()
+        .any(|p| p.idx != n.idx && (p.flags & 1) != 0 && is_br(p.bounds) && is_contained_in(n.bounds, p.bounds, 6))
 }
 
 /// Check if a clickable container (e.g. Compose Tab / Card / BottomNav item) already wraps a labeled descendant.
@@ -1385,5 +1496,35 @@ mod tests {
         assert_eq!(sum.entries[0].msg, "Retrying NFC transceive (×3)");
         assert_eq!(sum.entries[0].ts, "13:24:22.130");
         assert_eq!(sum.entries[1].msg, "TagLostException");
+    }
+
+    #[test]
+    fn suppresses_compose_card_overflow_icon_and_scroll_clipped_sliver() {
+        let nodes = vec![
+            node(0, "", "content", "FrameLayout", [0, 0, 1080, 2340], 64),
+            // Scrollable LazyColumn below TopAppBar (y=260..2100)
+            node(1, "", "", "View", [0, 260, 1080, 2100], 66),
+            // Partially scrolled-off icon under TopAppBar: 114x30px = 38x10dp flush at y=260
+            node(2, "", "", "View", [900, 260, 1014, 290], 65),
+            // Clickable book card with nested ⋮ action button (91% inside card)
+            node(3, "", "", "View", [48, 400, 1032, 700], 65),
+            node(4, "Dune", "", "TextView", [80, 440, 400, 500], 64),
+            node(5, "", "", "View", [900, 410, 1044, 554], 65),
+            // Bottom-right labeled FAB over scrollable text
+            node(6, "Another Book Title", "", "TextView", [80, 1860, 900, 1930], 64),
+            node(7, "+ Import book", "", "View", [600, 1840, 1032, 2008], 65),
+        ];
+        let issues = run_ux_audit(&nodes, AppMode::Compose, true, 0, None, 1080, 2340, 480);
+        // 38x10dp scrolled-off sliver must NOT trigger small_touch_target
+        assert!(!issues.iter().any(|i| i.code == "small_touch_target"));
+        // Nested ⋮ icon inside book card must NOT trigger overlapping_clickables
+        assert!(!issues.iter().any(|i| i.code == "overlapping_clickables"));
+        // Labeled bottom-right FAB over scrollable list should be `info`, never a noisy `warn`
+        assert!(!issues.iter().any(|i| i.severity == "warn"));
+        let fab = issues
+            .iter()
+            .find(|i| i.code == "fab_over_scrollable" || i.code == "clickable_obscures_text");
+        assert!(fab.is_some());
+        assert_eq!(fab.unwrap().severity, "info");
     }
 }

@@ -271,7 +271,13 @@ struct McpState {
 impl McpState {
     async fn ensure_runtime(&mut self) -> Result<Arc<AgentRuntime>> {
         if let Some(ref rt) = self.rt {
-            return Ok(rt.clone());
+            if !rt.is_disconnected() {
+                return Ok(rt.clone());
+            }
+            // Underlying on-device server or socket died (USB flicker, adb restart, parallel session):
+            // drop dead runtime cleanly and auto-reconnect!
+            self.rt = None;
+            self.mirror_url = None;
         }
         let policy = match std::env::var("DROIDAGENT_POLICY") {
             Ok(p) if !p.is_empty() => Policy::from_toml(&PathBuf::from(p))?,
@@ -286,6 +292,19 @@ impl McpState {
         let _ = rt.video.wait_first_frame(Duration::from_secs(3)).await;
         self.rt = Some(rt.clone());
         Ok(rt)
+    }
+
+    async fn dispatch_with_reconnect(&mut self, name: &str, args: Value) -> Result<Vec<Value>> {
+        match self.dispatch(name, args.clone()).await {
+            Ok(v) => Ok(v),
+            Err(e) if is_transport_error(&e) => {
+                // Auto-heal once if socket dropped (e.g. os error 10053/10054, BrokenPipe, EOF)
+                self.rt = None;
+                self.mirror_url = None;
+                self.dispatch(name, args).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn dispatch(&mut self, name: &str, args: Value) -> Result<Vec<Value>> {
@@ -639,7 +658,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "1.0.3" }
+                    "serverInfo": { "name": "droidagent", "version": "1.0.4" }
                 }
             }),
             "tools/list" => json!({
@@ -651,7 +670,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
             "tools/call" => {
                 let tname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let targs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match state.dispatch(tname, targs).await {
+                match state.dispatch_with_reconnect(tname, targs).await {
                     Ok(content) => json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -680,4 +699,16 @@ pub async fn run_mcp_stdio() -> Result<()> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+fn is_transport_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    msg.contains("control socket closed")
+        || msg.contains("10053")
+        || msg.contains("10054")
+        || msg.contains("broken pipe")
+        || msg.contains("connection reset")
+        || msg.contains("connection aborted")
+        || msg.contains("unexpected eof")
+        || msg.contains("eof")
 }
