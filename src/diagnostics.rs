@@ -874,8 +874,16 @@ fn estimate_box_contrast(
         return None;
     }
     lumas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let lo = lumas[lumas.len() / 12];
-    let hi = lumas[lumas.len() - 1 - lumas.len() / 12];
+    // Background = median pixel inside box; foreground stroke = furthest 2% tail (since thin glyph strokes cover ~3-8% of box area)
+    let bg = lumas[lumas.len() / 2];
+    let lo_idx = (lumas.len() / 50).min(lumas.len() - 1);
+    let hi_idx = lumas.len().saturating_sub(1 + lo_idx);
+    let fg = if (lumas[hi_idx] - bg).abs() >= (bg - lumas[lo_idx]).abs() {
+        lumas[hi_idx]
+    } else {
+        lumas[lo_idx]
+    };
+    let (hi, lo) = if fg >= bg { (fg, bg) } else { (bg, fg) };
     Some((hi + 0.05) / (lo + 0.05))
 }
 

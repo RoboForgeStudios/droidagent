@@ -221,6 +221,7 @@ struct NativeMirrorApp {
     // Live diagnostics state (refreshed async only while Studio Drawer is open or on-demand)
     diag_report: Arc<Mutex<Option<DiagnoseReport>>>,
     diag_busy: Arc<AtomicBool>,
+    review_busy: Arc<AtomicBool>,
     motion_busy: Arc<AtomicBool>,
     last_diag_poll: Instant,
     highlighted_issue: Option<UxIssue>,
@@ -263,6 +264,7 @@ impl NativeMirrorApp {
             last_fps_sample: Instant::now(),
             diag_report: Arc::new(Mutex::new(None)),
             diag_busy: Arc::new(AtomicBool::new(false)),
+            review_busy: Arc::new(AtomicBool::new(false)),
             motion_busy: Arc::new(AtomicBool::new(false)),
             last_diag_poll: Instant::now() - Duration::from_secs(10),
             highlighted_issue: None,
@@ -311,16 +313,16 @@ impl NativeMirrorApp {
     /// 1-Click Hero CTA: collects fresh Vitals + Logcat + UX Audit + saves PNG screenshot
     /// and copies a ready-to-paste AI Review Markdown Packet straight to OS clipboard!
     fn trigger_copy_ai_review(&mut self, ctx: &egui::Context) {
-        if self.diag_busy.swap(true, Ordering::SeqCst) {
+        if self.review_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.review_copied_until = Some(Instant::now() + Duration::from_millis(1800));
         let rt = self.rt.clone();
         let store = self.diag_report.clone();
         let ui_store = self.ui_nodes.clone();
         let toast = self.toast_msg.clone();
-        let busy = self.diag_busy.clone();
+        let busy = self.review_busy.clone();
         let ctx_c = ctx.clone();
+        self.review_copied_until = Some(Instant::now() + Duration::from_millis(2200));
 
         self.tokio.spawn(async move {
             let res = rt.diagnose(None, true).await;
@@ -601,13 +603,14 @@ impl NativeMirrorApp {
         dev_h: f32,
         paused: bool,
     ) {
-        // Gentle background refresh every 3.5s ONLY while Studio is open
-        if self.last_diag_poll.elapsed() > Duration::from_millis(3500) {
+        // Gentle background refresh every 5s ONLY while Studio is open
+        if self.last_diag_poll.elapsed() > Duration::from_millis(5000) {
             self.trigger_refresh_diagnose(ctx, self.studio_tab == StudioTab::Inspect);
         }
 
         let report_opt = self.diag_report.lock().unwrap().clone();
         let diag_busy = self.diag_busy.load(Ordering::Relaxed);
+        let review_busy = self.review_busy.load(Ordering::Relaxed);
         let motion_busy = self.motion_busy.load(Ordering::Relaxed);
 
         egui::SidePanel::right("studio_drawer")
@@ -738,19 +741,19 @@ impl NativeMirrorApp {
                     let review_w = (total_w - 8.0) * 0.62;
                     let motion_w = total_w - 8.0 - review_w;
 
-                    let (r_lbl, r_bg, r_stroke, r_txt) = if copied_review {
+                    let (r_lbl, r_bg, r_stroke, r_txt) = if review_busy {
+                        (
+                            "Building Packet...",
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 28),
+                            Color32::from_rgba_unmultiplied(34, 211, 238, 110),
+                            ACCENT_CYAN,
+                        )
+                    } else if copied_review {
                         (
                             "Copied AI Packet!",
                             Color32::from_rgba_unmultiplied(16, 185, 129, 46),
                             Color32::from_rgba_unmultiplied(52, 211, 153, 180),
                             ACCENT_EMERALD,
-                        )
-                    } else if diag_busy {
-                        (
-                            "Collecting...",
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 28),
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 110),
-                            ACCENT_CYAN,
                         )
                     } else {
                         (
