@@ -344,15 +344,41 @@ impl AgentRuntime {
         Ok(resp)
     }
 
-    pub async fn launch_app(&self, package: &str) -> Result<Value> {
+    pub async fn launch_app(&self, package: &str, wait_ready_ms: u64) -> Result<Value> {
         match self.policy.check_package(package) {
             Verdict::Deny => return Err(anyhow!("POLICY_DENIED: {package}")),
             Verdict::Confirm => return Err(anyhow!("CONFIRM_REQUIRED: {package}")),
             Verdict::Allow => {}
         }
+        let t0 = std::time::Instant::now();
         let ok = self.session.launch_app(package);
-        self.emit("launch", json!({ "package": package, "ok": ok }));
-        Ok(json!({ "ok": ok, "package": package }))
+        let mut settled = false;
+        if ok && wait_ready_ms > 0 {
+            let deadline = t0 + Duration::from_millis(wait_ready_ms.min(8000));
+            let mut first_pkg_seen: Option<std::time::Instant> = None;
+            while std::time::Instant::now() < deadline {
+                if let Ok(tree) = self.ui_dump(80, 12).await {
+                    let cur_pkg = tree.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
+                    let count = tree.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if cur_pkg == package {
+                        let seen_at = *first_pkg_seen.get_or_insert_with(std::time::Instant::now);
+                        if count >= 2 || seen_at.elapsed() >= Duration::from_millis(250) {
+                            // Brief settle so first rendered H.264 frame arrives before immediate diagnose/observe
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            settled = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let settle_ms = t0.elapsed().as_millis() as u64;
+        self.emit(
+            "launch",
+            json!({ "package": package, "ok": ok, "settled": settled, "settle_ms": settle_ms }),
+        );
+        Ok(json!({ "ok": ok, "package": package, "settled": settled, "settle_ms": settle_ms }))
     }
 
     pub async fn tap_element(&self, params: Value) -> Result<Value> {
@@ -450,7 +476,7 @@ impl AgentRuntime {
     /// Collect full-picture app/game diagnostic report (AppMode, gfxinfo Jank/p95, meminfo, thermal,
     /// PID-filtered logcat, deterministic UX & WCAG contrast audit) in ~80-120ms.
     pub async fn diagnose(&self, hint_pkg: Option<String>, include_ui: bool) -> Result<(crate::diagnostics::DiagnoseReport, Value)> {
-        let ui_tree = if include_ui {
+        let mut ui_tree = if include_ui {
             self.ui_dump(350, 28).await.unwrap_or_else(|_| json!({}))
         } else {
             self.last_ui()
@@ -459,7 +485,7 @@ impl AgentRuntime {
         let rgba = self.video.grab_rgba_snapshot();
         let adb = self.session.adb.clone();
         let serial = self.session.serial.clone();
-        let pkg_hint = hint_pkg.or_else(|| {
+        let pkg_hint = hint_pkg.clone().or_else(|| {
             ui_tree
                 .get("pkg")
                 .and_then(|v| v.as_str())
@@ -467,7 +493,7 @@ impl AgentRuntime {
                 .map(|s| s.to_string())
         });
         let ui_clone = ui_tree.clone();
-        let report = tokio::task::spawn_blocking(move || {
+        let mut report = tokio::task::spawn_blocking(move || {
             let rgba_ref = rgba.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
             crate::diagnostics::collect_device_telemetry(
                 &adb,
@@ -479,6 +505,44 @@ impl AgentRuntime {
             )
         })
         .await?;
+
+        // Transition sync guard: if ui_dump caught the previous launcher/screen while dumpsys already
+        // reflects the newly focused package, briefly wait for UiAutomation to catch up and resync!
+        if include_ui && !report.env.package.is_empty() {
+            let target_pkg = report.env.package.clone();
+            let ui_pkg = ui_tree.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
+            if ui_pkg != target_pkg {
+                for _ in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    if let Ok(fresh) = self.ui_dump(350, 28).await {
+                        let fp = fresh.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
+                        if fp == target_pkg {
+                            ui_tree = fresh;
+                            let meta2 = self.video.meta();
+                            let rgba2 = self.video.grab_rgba_snapshot();
+                            let adb2 = self.session.adb.clone();
+                            let serial2 = self.session.serial.clone();
+                            let ui_clone2 = ui_tree.clone();
+                            let tpkg2 = target_pkg.clone();
+                            report = tokio::task::spawn_blocking(move || {
+                                let rgba_ref = rgba2.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice()));
+                                crate::diagnostics::collect_device_telemetry(
+                                    &adb2,
+                                    &serial2,
+                                    Some(&tpkg2),
+                                    &meta2,
+                                    &ui_clone2,
+                                    rgba_ref,
+                                )
+                            })
+                            .await?;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         Ok((report, ui_tree))
     }
 }

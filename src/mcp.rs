@@ -230,11 +230,14 @@ fn tools_schema() -> Value {
         },
         {
             "name": "android_launch_app",
-            "description": "Launch an installed Android app by package name (enforced by allow/deny/confirm policy).",
+            "description": "Launch an installed Android app by package name (enforced by allow/deny/confirm policy) and wait until its foreground window settles.",
             "inputSchema": {
                 "type": "object",
                 "required": ["package"],
-                "properties": { "package": { "type": "string" } }
+                "properties": {
+                    "package": { "type": "string" },
+                    "wait_ready_ms": { "type": "integer", "default": 2500, "description": "Max ms to wait for the target app UI to appear in foreground (0 to return immediately)" }
+                }
             }
         },
         {
@@ -585,7 +588,11 @@ impl McpState {
                     .get("package")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("Missing package"))?;
-                rt.launch_app(pkg).await?
+                let wait_ms = args
+                    .get("wait_ready_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2500);
+                rt.launch_app(pkg, wait_ms).await?
             }
             "android_device_info" => rt.device_info().await?,
             "android_pause" => rt.pause("mcp"),
@@ -632,7 +639,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "1.0.2" }
+                    "serverInfo": { "name": "droidagent", "version": "1.0.3" }
                 }
             }),
             "tools/list" => json!({
