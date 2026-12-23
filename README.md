@@ -183,6 +183,10 @@ sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbc
 
 See [examples/policy.example.toml](examples/policy.example.toml) to configure `allow_packages`, `deny_packages` (e.g. banking apps), `confirm_packages`, and `max_actions_per_minute`.
 
+## Accelerate Google ARTEMIS (`83×` Faster)
+
+Using **Google ARTEMIS**? Drop in [`integrations/artemis/droidagent_driver.py`](integrations/artemis/droidagent_driver.py) and set `ARTEMIS_DRIVER=droidagent` to cut ARTEMIS's `get_screen_data()` from `~1,548 ms` (`~2 MB` PNG) down to **`18.6 ms`** (`~24 KB` inline JPEG) with warm Z-order UI trees out of the box — see [**integrations/artemis/README.md**](integrations/artemis/README.md) for the 2-minute setup & benchmarks.
+
 ## For Contributors, Forkers & AI Coding Agents
 
 Want to fork `droidagent`, add a native macOS VideoToolbox / Linux VA-API hardware decoder, add new MCP tools, or hand the repo to an AI coding agent?

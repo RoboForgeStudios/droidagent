@@ -69,6 +69,7 @@ Preserve these invariants across all forks and PRs:
 | `assets/icons/*.png` | Embedded icon sprites (`include_bytes!`) for window icon and toolbar buttons. |
 | `ui/index.html` | Single-file WebCodecs browser client embedded into `src/web.rs` for `--web` / remote SSH mode. |
 | `examples/policy.example.toml` | Sample guardrails policy file. |
+| `integrations/artemis/` | Drop-in Google ARTEMIS `BaseDeviceDriver` (`ARTEMIS_DRIVER=droidagent`, ~83× faster `get_screen_data`) + setup guide. |
 | `.github/workflows/ci.yml` | Cross-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`): `cargo check` + `cargo test`. |
 | `.github/workflows/release.yml` | Tag-triggered (`v*`) 4-target release build (`windows-x64`, `macos-arm64`, `macos-x64`, `linux-x64`) + GitHub Release artifact upload. |
 
