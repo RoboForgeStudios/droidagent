@@ -1,9 +1,10 @@
 [package]
 name = "droidagent"
-version = "2.0.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Standalone scrcpy-level 60 FPS Android Mirror, AI Studio & Semantic MCP Runtime"
+description = "Zero-DLL native GPU Android mirror, floating Phone Silhouette, AI Studio & 23-tool semantic MCP server"
+repository = "https://github.com/RoboForgeStudios/droidagent"
 
 [dependencies]
 anyhow = "1"

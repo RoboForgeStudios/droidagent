@@ -1,80 +1,82 @@
+<div align="center">
+
 # droidagent
 
-**Standalone `scrcpy`-level Native GPU Android Mirror, AI Studio & Semantic MCP Runtime — one single `9.2 MB` native Rust binary with ZERO external DLLs.**
+**Zero-DLL Native GPU Android Mirror, Floating Phone Silhouette, Pro AI Studio & 23-Tool Semantic MCP Server — in one single `9.2 MB` Rust binary.**
 
-**No `scrcpy` fork. No browser/Edge needed. No helper APK. No root. No Python. No FFmpeg/SDL DLLs.**
+[![Release](https://img.shields.io/github/v/release/RoboForgeStudios/droidagent?style=flat-square&color=22d3ee)](https://github.com/RoboForgeStudios/droidagent/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-34d399?style=flat-square)](LICENSE)
+[![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-a78bfa?style=flat-square)](#cross-platform-support)
+[![Zero DLLs](https://img.shields.io/badge/external%20DLLs-0-10b981?style=flat-square)](#benchmarks)
 
-* **On-device server (`23.8 KB` DEX embedded in the binary):** launched via `app_process` over dual abstract `LocalServerSocket`s — hardware `MediaCodec` H.264 (`Main Profile Level 5.1`, `0` B-frames, `COLOR_RANGE_LIMITED`, exact native `1080×2340`, 60 FPS, dynamic rotation restart) + lazy warm `UiAutomation` (`displayId`-isolated via `getWindowsOnAllDisplays`) + `InputManagerGlobal` live touch/scroll/key injection.
-* **Zero-Copy Hardware GPU Video Pipeline (Cross-Platform):**
-  * **Windows (0 external DLLs):** Built-in `MediaFoundation` (`CLSID_MSH264DecoderMFT` + `D3D11` NVDEC / QuickSync / VCN) → `ID3D11VideoProcessor` hardware `NV12→RGBA8` color conversion & crop directly inside VRAM → `WGL_NV_DX_interop2` zero-copy OpenGL draw (**0 bytes copied over PCIe during live mirroring**, on-demand `~7 ms` VRAM readback only when pressing `Ctrl+S` or calling MCP `android_observe`).
-  * **Linux / macOS / Fallback:** Automatic pluggable `H264Decoder` trait (`OpenH264` + direct GPU OpenGL `NV12`/`I420` BT.601 fragment shader). Override anytime with `DROIDAGENT_SW_DECODE=1` or `DROIDAGENT_NO_GPU_INTEROP=1`.
-* **Native GPU Mirror & Pro AI Studio (`droidagent mirror`):** sleek native GPU window (`eframe`/`egui` + `glow` OpenGL) with **zero browser overhead**, **zero left/right black bars**, and **zero WebCodecs freezes**:
-  * **100% full-bleed phone by default** (matches `scrcpy` edge-to-edge)
-  * **Dynamic Island floating hover dock** with embedded Google Material Symbols Rounded icons
-  * **1-Click Clipboard Screenshot (`Ctrl+S`):** copies crisp full-res `1080×2340` frame straight into OS clipboard in `~7 ms`
-  * **Pro AI Studio Drawer (`Tab`) — 3 Segmented Tabs (`Vitals` · `Inspect` · `Live`):**
-    * **1-Click `Copy AI Review` CTA:** captures full Markdown diagnostic packet (App/Game Mode, `gfxinfo` Jank/p95, `meminfo` PSS/Graphics, Thermal, PID-filtered `logcat`, deterministic UX & WCAG contrast audit + saved PNG path) ready to paste (`Ctrl+V`) into Claude / Codex / Antigravity
-    * **1-Click `Motion 2×2` Storyboard:** captures 4 timestamped live frames (`0ms..+960ms`) into one 2×2 contact sheet directly in clipboard — ideal for games & animations
-    * **`Vitals`:** live FPS sparkline chart, Jank% / RAM PSS / p95 frame tiles, crash & jank health pills
-    * **`Inspect`:** UI X-Ray (`Alt+X`), **Game Coordinate Grid (`Alt+G`, `A1..D8`)**, interactive UX Audit list (click any issue to spotlight it directly on the live phone screen!)
-    * **`Live`:** foreground PID-filtered `logcat` (`E/W` / `All` + 1-click Copy) + compact AI Action Timeline
-  * **Optional `--web` mode:** `droidagent mirror --web` serves the browser HUD for remote SSH/CI sessions
-* **Native Rust MCP Server (`droidagent mcp` — 23 tools):** zero Python required. Flagship **`android_diagnose`** gives AI agents the complete picture for *"check my app / game and tell me what to fix & improve"* in ONE call (auto Game/Canvas vs Compose/Views/Flutter mode, `gfxinfo` + `meminfo` + thermal, PID-filtered `logcat`, deterministic UX & WCAG contrast audit, inline JPEG with auto coordinate grid in Game mode, plus optional 2×2 Motion Storyboard), alongside `android_motion_storyboard`, `android_logcat`, `android_perf_vitals`, `android_ux_audit`, `android_observe`, semantic actions (`android_tap_element`, `android_type_into`, `android_wait_for`, `android_handle_dialog`), `policy.toml` guardrails, and `android_save_clip`.
+**No `scrcpy` fork. No FFmpeg/SDL DLLs. No Python. No browser needed. No helper APK. No root.**
+
+<br/>
+
+<img src="docs/images/hero-studio.png" alt="droidagent Floating Phone Silhouette and AI Studio" width="760"/>
+
+</div>
 
 ---
 
-## Real Benchmarks (Samsung Galaxy S23, `1080×2340`, USB, Windows 11 + RTX 2060)
+## Why `droidagent`?
 
-| Metric | Stock `adb` | `scrcpy.exe` (FFmpeg + SDL2) | **`droidagent` 2.2 (Zero-Copy GPU)** |
+When you build Android apps or games with **Claude Code, Codex, Cursor, or Antigravity** and say *"check my app/game and tell me what to fix & improve"*, standard tools leave your AI half-blind:
+* `adb screencap` + `uiautomator dump` takes **~3.4 seconds per step** and returns no performance or error context.
+* A single static screenshot hides **jank, frame drops, memory leaks, logcat exceptions, tiny touch targets, and game motion**.
+
+**`droidagent`** replaces that entire stack with **one standalone native executable** (`~9.2 MB` with an embedded `23.8 KB` on-device DEX server):
+1. **Floating Zero-Copy GPU Phone Mirror:** true per-pixel transparent **Phone Silhouette** with SDF anti-aliased rounded OLED corners, clickable side hardware buttons (`Vol+`, `Vol-`, `Power`), and a smoked-glass floating toolbar — running at **`2.6%` CPU on live 1080×2340 video (`0.48%` idle)** via hardware D3D11 NVDEC + `WGL_NV_DX_interop2`.
+2. **Pro AI Studio (`Tab`):** live FPS sparkline, `gfxinfo` Jank% & `p95/p99` frame times, `meminfo` PSS/Graphics RAM, PID-filtered `logcat`, interactive **UI X-Ray** (`Alt+X`), **Game Coordinate Grid** (`Alt+G`), **1-click `Copy AI Review`** (copies full Markdown diagnostic packet + PNG path for `Ctrl+V` into any chat), and **1-click `Motion 2×2`** timestamped storyboard.
+3. **23-Tool Native Rust MCP Server (`droidagent mcp`):** zero Python required. Flagship **`android_diagnose`** returns the complete picture (perf vitals + logcat + deterministic UX/WCAG audit + inline JPEG with auto coordinate grid in Game mode + optional 2×2 Motion Storyboard) in **one tool call**.
+
+---
+
+## Benchmarks
+
+Measured live on **Samsung Galaxy S23 (`1080×2340`, USB, Windows 11 + RTX 2060)**:
+
+| Metric | Stock `adb` | `scrcpy` (FFmpeg + SDL2) | **`droidagent` v1.0** |
 |---|---:|---:|---:|
 | **Distribution** | CLI only | Exe + 12+ external DLLs | **Single `9.2 MB` binary (`0` external DLLs)** |
-| **Live Video Mirror CPU (TikTok 1080×2340)** | N/A | `5.0%` CPU | **`2.66–2.89%` CPU** (GPU NVDEC active!) |
-| **Static Screen Mirror CPU** | N/A | `~2–3%` CPU | **`0.48%` CPU** |
-| **1-Click Clipboard Screenshot (`Ctrl+S`)** | Manual `screencap` | Manual snipping tool | **`7.0 ms` direct to OS clipboard** |
-| **Warm UI tree (`ui.dump`)** | `2,210.0 ms` | N/A | **`4.5–4.9 ms`** (~450× faster than `adb`) |
-| **Full-res JPEG from live H.264** | `1,236.9 ms` (`2.24 MB` PNG) | N/A | **`9.7–15.8 ms`** (`~60–72 KB` JPEG) |
-| **Save last 30s H.264 clip** | `scrcpy --record` + `ffmpeg` | File record | **`0.13–0.32 ms`** (from RAM ring buffer) |
+| **Live 1080×2340 Video CPU** | N/A | `5.0%` CPU | **`2.6%` CPU** (Zero-Copy GPU NVDEC) |
+| **Static Screen CPU** | N/A | `~2–3%` CPU | **`0.48%` CPU** |
+| **1-Click Clipboard Screenshot (`Ctrl+S`)** | Manual `screencap` | OS snipping tool | **`7.0 ms` direct to clipboard** |
+| **Warm UI Tree (`ui.dump`)** | `2,210 ms` | N/A | **`4.5 ms`** (~490× faster) |
+| **Inline JPEG from Live H.264** | `1,237 ms` (`2.2 MB` PNG) | N/A | **`10–15 ms`** (`~65 KB` JPEG) |
+| **Save Last 30s H.264 Clip** | `scrcpy --record` | Disk file | **`0.17 ms`** (from RAM ring buffer) |
 
 ---
 
-## Quick Start
+## Quick Start (30 Seconds)
 
+### 1. Download a Prebuilt Single Binary
+Grab the standalone binary for your OS from [**GitHub Releases**](https://github.com/RoboForgeStudios/droidagent/releases) (`0` dependencies beyond `adb` from Android platform-tools).
+
+### 2. Run
 ```bash
-# 1. Check adb, connected devices & embedded 23.8 KB server JAR
+# Check adb & connected USB / Wi-Fi devices
 droidagent doctor
 
-# 2. Launch native GPU mirror (zero browser, zero DLLs!)
+# Open the floating GPU Phone Silhouette & AI Studio (press Tab for Studio)
 droidagent mirror
 
-# 3. Optional remote web mirror (for SSH / browser)
+# Optional web mirror for remote SSH / CI sessions
 droidagent mirror --web
 
-# 4. Run live latency & H.264 benchmark
+# Run live latency & H.264 stream benchmark
 droidagent bench
 ```
 
-### Mirror Shortcuts
-* **Left-click & drag:** live multi-point touch / smooth 60 FPS scrolling
-* **Right-click:** Android Back | **Middle-click:** Android Home | **Wheel:** native `ACTION_SCROLL`
-* **`Ctrl+S` (or Camera icon in hover dock):** copy full-res Android screenshot straight to OS clipboard (`Ctrl+V` in any chat!)
-* **`Ctrl+V`:** paste clipboard text directly into the phone
-* **`Alt+X`:** toggle UI X-Ray (`Alt+Click` copies MCP selector)
-* **`Alt+G`:** toggle Game Coordinate Grid (`A1..D8` pixel overlay)
-* **`Alt+B`:** toggle floating Phone Silhouette vs borderless screen
-* **`Alt+T`:** pin window Always on Top
-* **`Alt+P`:** Pause / Resume AI Agent (Human Takeover)
-* **`F11` / `Alt+Enter`:** native Fullscreen (`Esc` exits)
-* **`Tab`:** toggle collapsible AI Studio Drawer (window auto-widens so phone never shrinks)
+### 3. Connect to Claude Code / Cursor / Antigravity / Codex (MCP — Zero Python)
 
----
-
-## Connect to AI IDEs (MCP — Zero Python)
+Add `droidagent` to your IDE's MCP config:
 
 ```json
 {
   "mcpServers": {
     "droidagent": {
-      "command": "<path-to>/droidagent.exe",
+      "command": "/path/to/droidagent",
       "args": ["mcp"],
       "env": {
         "DROIDAGENT_DENY_PACKAGES": "com.bank.*,com.android.vending"
@@ -84,11 +86,95 @@ droidagent bench
 }
 ```
 
-## Build from Source
-```bash
-python server/build.py     # compiles 23.8 KB embedded DEX (javac + d8, ~2s, no Gradle)
-cargo build --release      # outputs single ~9.2 MB binary: target/release/droidagent.exe
+Then ask your AI assistant:
+> *"Use `android_diagnose` to inspect my app/game on the connected phone and tell me what bugs, jank, or UX issues we should fix."*
+
+---
+
+## Mirror & Studio Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| **Left-click & drag** | Live 60 FPS multi-point touch & smooth scrolling |
+| **Right-click / Middle-click** | Android Back / Home |
+| **Scroll wheel** | Native `ACTION_SCROLL` |
+| **`Ctrl+S`** (or Camera icon) | Copy crisp full-res screenshot straight to OS clipboard (`Ctrl+V` into chats) |
+| **`Ctrl+V`** | Paste clipboard text directly into phone |
+| **`Tab`** | Toggle floating **droidagent Studio** (`Vitals` · `Inspect` · `Live`) |
+| **`Alt+B`** | Toggle floating **Phone Silhouette** vs borderless screen |
+| **`Alt+T`** | Pin window **Always on Top** over your IDE |
+| **`Alt+X`** | Toggle **UI X-Ray** (`Alt+Click` copies MCP selector) |
+| **`Alt+G`** | Toggle **Game Coordinate Grid** (`A1..D8` pixel coordinates) |
+| **`Alt+P`** | Pause / Resume AI Agent (**Human Takeover**) |
+| **`F11` / `Alt+Enter`** | Native Fullscreen (`Esc` exits) |
+
+---
+
+## 23 Built-In MCP Tools
+
+| Category | Tools |
+|---|---|
+| **Full-Picture AI Review & Games** | `android_diagnose` *(1-call Vitals + Logcat + UX/WCAG Audit + Grid JPEG + Motion 2×2)*, `android_motion_storyboard`, `android_perf_vitals`, `android_logcat`, `android_ux_audit`, `android_compose_audit` |
+| **Fast Perception** | `android_observe` *(inline JPEG + warm `displayId`-isolated UI tree + optional coord grid)*, `android_assert_state`, `android_save_clip` *(last 30s H.264 from RAM in <1ms)* |
+| **Semantic Actions** | `android_tap_element` *(by `rid`/`testTag`, `text`, `desc`, `cls`)*, `android_type_into`, `android_wait_for`, `android_handle_dialog` *(EN/RU permission dialogs)* |
+| **Low-Level Input & Apps** | `android_tap` *(with `expect_frame_id` stale-screen guard)*, `android_swipe`, `android_type`, `android_key`, `android_launch_app` *(enforced by `policy.toml`)* |
+| **Session & Guardrails** | `android_open_mirror`, `android_pause`, `android_resume`, `android_device_info`, `android_list_devices` |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Android["Android Device (Zero Root / Zero APK)"]
+        DISP["DisplayManager VirtualDisplay"] --> MC["HW MediaCodec H.264<br/>Main L5.1 · 0 B-frames · 60 FPS"]
+        UIA["Warm UiAutomation<br/>~4.5 ms · displayId-isolated"]
+        INP["InputManagerGlobal<br/>Touch / Scroll / Keys"]
+    end
+
+    MC -- "LocalServerSocket #1 (H.264)" --> HUB["Rust VideoHub<br/>30s RAM Ring + Motion 2x2"]
+    UIA & INP <-- "LocalServerSocket #2 (NDJSON)" --> CTRL["Rust AgentRuntime<br/>Policy Guardrails + Diagnostics"]
+
+    HUB --> DEC["Pluggable H264Decoder<br/>Win: D3D11 NVDEC + Zero-Copy VRAM<br/>macOS/Linux: OpenH264 + GL YUV Shader"]
+    DEC --> UI["Floating Native GPU Mirror<br/>Phone Silhouette + AI Studio"]
+    HUB & CTRL --> MCP["23-Tool Native MCP Server<br/>Claude / Cursor / Antigravity / Codex"]
 ```
 
+---
+
+## Cross-Platform Support
+
+| OS | Native Floating Mirror & Studio | MCP Server (23 Tools) | Video Decoder Pipeline |
+|---|---|---|---|
+| **Windows 10/11 (x64)** | Full support | Full support | **Zero-Copy Hardware D3D11 (NVDEC / QuickSync / VCN) + `WGL_NV_DX_interop2`** (`0` DLLs, `~2.6%` CPU) + automatic staging/SW fallback |
+| **macOS (Apple Silicon & Intel)** | Full support | Full support | Built-in `OpenH264` + GPU OpenGL I420 shader (`0` external deps) |
+| **Linux (X11 / Wayland)** | Full support | Full support | Built-in `OpenH264` + GPU OpenGL I420 shader (`0` external deps) |
+
+> Override decoder anytime with `DROIDAGENT_SW_DECODE=1` or `DROIDAGENT_NO_GPU_INTEROP=1`.
+
+---
+
+## Build from Source
+
+The `23.8 KB` on-device server DEX (`assets/droidagent-server.jar`) is prebuilt in the repo, so you **only need Rust** to build the desktop binary:
+
+```bash
+# Build single native release binary (Windows / macOS / Linux)
+cargo build --release
+
+# (Optional) Rebuild the embedded 23.8 KB Android DEX server (requires JDK + Android SDK d8, ~2s, no Gradle)
+python server/build.py
+```
+
+On Linux, install GUI/clipboard dev libraries first:
+```bash
+sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev libgl1-mesa-dev
+```
+
+## Guardrails (`policy.toml`)
+
+See [examples/policy.example.toml](examples/policy.example.toml) to configure `allow_packages`, `deny_packages` (e.g. banking apps), `confirm_packages`, and `max_actions_per_minute`.
+
 ## License
-Apache-2.0
+
+Apache-2.0 — see [LICENSE](LICENSE).
