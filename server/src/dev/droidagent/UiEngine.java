@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -104,74 +105,130 @@ public final class UiEngine {
     public String getLastPackage() { return lastPkg; }
     public String getLastActivity() { return lastActivity; }
 
-    /** Return root AccessibilityNodeInfo for the target displayId (isolated for virtual displays). */
-    public AccessibilityNodeInfo getRootForDisplay(UiAutomation inst, int displayId) {
-        if (displayId == 0) {
-            AccessibilityNodeInfo active = inst.getRootInActiveWindow();
-            if (active != null) return active;
+    private static final class WindowSlice {
+        final AccessibilityNodeInfo root;
+        final String pkg;
+        final Rect bounds;
+        final int layer;
+        final boolean focused;
+        final boolean active;
+
+        WindowSlice(AccessibilityNodeInfo root, String pkg, Rect bounds, int layer, boolean focused, boolean active) {
+            this.root = root;
+            this.pkg = pkg;
+            this.bounds = bounds;
+            this.layer = layer;
+            this.focused = focused;
+            this.active = active;
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            try {
-                SparseArray<List<AccessibilityWindowInfo>> all = inst.getWindowsOnAllDisplays();
-                if (all != null) {
-                    List<AccessibilityWindowInfo> wins = all.get(displayId);
-                    if (wins != null && !wins.isEmpty()) {
-                        // Prefer focused/active application window on that display
-                        AccessibilityWindowInfo fallback = null;
-                        for (AccessibilityWindowInfo w : wins) {
-                            if (w == null) continue;
-                            if (w.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                                if (w.isFocused() || w.isActive()) {
-                                    AccessibilityNodeInfo r = w.getRoot();
-                                    if (r != null) return r;
-                                }
-                                if (fallback == null) fallback = w;
-                            }
-                        }
-                        if (fallback != null) {
-                            AccessibilityNodeInfo r = fallback.getRoot();
-                            if (r != null) return r;
-                        }
-                        for (AccessibilityWindowInfo w : wins) {
-                            if (w != null) {
-                                AccessibilityNodeInfo r = w.getRoot();
-                                if (r != null) return r;
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-        return displayId == 0 ? inst.getRootInActiveWindow() : null;
     }
 
-    /** Collect visible windows across target displayId (includes dialogs/popups above the app!). */
-    private List<AccessibilityNodeInfo> getRootsForDisplay(UiAutomation inst, int displayId) {
-        List<AccessibilityNodeInfo> roots = new ArrayList<>();
+    /**
+     * Collect visible app/dialog windows on target displayId sorted topmost-first (by Z-order layer DESC),
+     * excluding lower Activity windows occluded behind a modal Compose Dialog / Paywall / BottomSheet / AlertDialog.
+     */
+    private List<WindowSlice> getVisibleWindowsZOrdered(UiAutomation inst, int displayId) {
+        List<WindowSlice> raw = new ArrayList<>();
+        List<AccessibilityWindowInfo> wins = null;
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 SparseArray<List<AccessibilityWindowInfo>> all = inst.getWindowsOnAllDisplays();
                 if (all != null) {
-                    List<AccessibilityWindowInfo> wins = all.get(displayId);
-                    if (wins != null) {
-                        for (AccessibilityWindowInfo w : wins) {
-                            if (w == null) continue;
-                            int t = w.getType();
-                            if (t == AccessibilityWindowInfo.TYPE_APPLICATION
-                                    || t == AccessibilityWindowInfo.TYPE_SYSTEM) {
-                                AccessibilityNodeInfo r = w.getRoot();
-                                if (r != null) roots.add(r);
-                            }
-                        }
-                    }
+                    wins = all.get(displayId);
                 }
             } catch (Throwable ignored) {}
         }
-        if (roots.isEmpty()) {
-            AccessibilityNodeInfo r = getRootForDisplay(inst, displayId);
-            if (r != null) roots.add(r);
+        if ((wins == null || wins.isEmpty()) && displayId == 0) {
+            try {
+                wins = inst.getWindows();
+            } catch (Throwable ignored) {}
         }
-        return roots;
+        if (wins != null) {
+            for (AccessibilityWindowInfo w : wins) {
+                if (w == null) continue;
+                int t = w.getType();
+                if (t != AccessibilityWindowInfo.TYPE_APPLICATION
+                        && t != AccessibilityWindowInfo.TYPE_SYSTEM) {
+                    continue;
+                }
+                AccessibilityNodeInfo r = w.getRoot();
+                if (r == null) continue;
+                String rp = r.getPackageName() != null ? r.getPackageName().toString() : "";
+                if ("com.android.systemui".equals(rp)) {
+                    safeRecycle(r);
+                    continue;
+                }
+                Rect b = new Rect();
+                try {
+                    w.getBoundsInScreen(b);
+                } catch (Throwable ignored) {}
+                if (b.width() <= 0 || b.height() <= 0) {
+                    r.getBoundsInScreen(b);
+                }
+                raw.add(new WindowSlice(r, rp, b, w.getLayer(), w.isFocused(), w.isActive()));
+            }
+        }
+
+        if (raw.isEmpty() && displayId == 0) {
+            AccessibilityNodeInfo active = inst.getRootInActiveWindow();
+            if (active != null) {
+                String rp = active.getPackageName() != null ? active.getPackageName().toString() : "";
+                Rect b = new Rect();
+                active.getBoundsInScreen(b);
+                raw.add(new WindowSlice(active, rp, b, 0, true, true));
+            }
+        }
+
+        // Sort topmost first: higher Z-layer -> focused -> active
+        Collections.sort(raw, (a, b) -> {
+            if (b.layer != a.layer) return Integer.compare(b.layer, a.layer);
+            if (b.focused != a.focused) return b.focused ? 1 : -1;
+            if (b.active != a.active) return b.active ? 1 : -1;
+            return 0;
+        });
+
+        List<WindowSlice> visible = new ArrayList<>();
+        for (WindowSlice cand : raw) {
+            boolean occluded = false;
+            long candArea = Math.max(1L, (long) cand.bounds.width() * (long) cand.bounds.height());
+            for (WindowSlice higher : visible) {
+                int ix1 = Math.max(cand.bounds.left, higher.bounds.left);
+                int iy1 = Math.max(cand.bounds.top, higher.bounds.top);
+                int ix2 = Math.min(cand.bounds.right, higher.bounds.right);
+                int iy2 = Math.min(cand.bounds.bottom, higher.bounds.bottom);
+                if (ix2 > ix1 && iy2 > iy1) {
+                    long inter = (long) (ix2 - ix1) * (long) (iy2 - iy1);
+                    long higherArea = Math.max(1L, (long) higher.bounds.width() * (long) higher.bounds.height());
+                    // A higher-layer focused/modal window (Compose Dialog, Paywall, BottomSheet, PermissionDialog)
+                    // floating on top of an Activity window occludes the Activity underneath (scrim + blocked touch).
+                    if (higher.focused
+                            || (inter * 100L / candArea) >= 30L
+                            || (inter * 100L / higherArea) >= 60L) {
+                        occluded = true;
+                        break;
+                    }
+                }
+            }
+            if (occluded) {
+                safeRecycle(cand.root);
+            } else {
+                visible.add(cand);
+            }
+        }
+        return visible;
+    }
+
+    /** Return topmost visible root AccessibilityNodeInfo for the target displayId (Z-order aware!). */
+    public AccessibilityNodeInfo getRootForDisplay(UiAutomation inst, int displayId) {
+        List<WindowSlice> vis = getVisibleWindowsZOrdered(inst, displayId);
+        if (vis.isEmpty()) {
+            return displayId == 0 ? inst.getRootInActiveWindow() : null;
+        }
+        AccessibilityNodeInfo top = vis.get(0).root;
+        for (int i = 1; i < vis.size(); i++) {
+            safeRecycle(vis.get(i).root);
+        }
+        return top;
     }
 
     public Map<String, Object> dumpUiTree(int displayId, int maxNodes, int maxDepth, boolean includeInvisible) {
@@ -194,36 +251,24 @@ public final class UiEngine {
             return res;
         }
 
-        AccessibilityNodeInfo primary = getRootForDisplay(inst, displayId);
-        List<AccessibilityNodeInfo> roots = getRootsForDisplay(inst, displayId);
-        String pkg = primary != null && primary.getPackageName() != null
-                ? primary.getPackageName().toString() : "";
-        // Avoid double walking same root instance; prefer active/app window first
-        if (primary != null && roots.isEmpty()) {
-            roots.add(primary);
-        }
-
+        List<WindowSlice> windows = getVisibleWindowsZOrdered(inst, displayId);
+        String pkg = "";
         List<Object> nodes = new ArrayList<>();
         int[] stats = new int[6]; // [truncated, composeHint, appRidCount, totalWalked, classicXmlMeaningful, plainViewMeaningful]
         Rect rect = new Rect();
+        List<Rect> higherBounds = new ArrayList<>();
         try {
-            if (primary != null) {
-                walk(primary, 0, maxDepth, maxNodes, includeInvisible, rect, nodes, stats);
-            }
-            for (AccessibilityNodeInfo r : roots) {
-                if (primary != null && r.equals(primary)) continue;
-                CharSequence rPkg = r.getPackageName();
-                // Skip system status/nav bar clutter unless permission dialog
-                if (rPkg != null) {
-                    String rp = rPkg.toString();
-                    if ("com.android.systemui".equals(rp)) continue;
-                    if (pkg.isEmpty()) pkg = rp;
+            for (WindowSlice ws : windows) {
+                if (pkg.isEmpty() && !ws.pkg.isEmpty()) {
+                    pkg = ws.pkg;
                 }
-                walk(r, 0, maxDepth, maxNodes, includeInvisible, rect, nodes, stats);
+                walk(ws.root, 0, maxDepth, maxNodes, includeInvisible, rect, higherBounds, nodes, stats);
+                if (ws.bounds.width() > 0 && ws.bounds.height() > 0) {
+                    higherBounds.add(ws.bounds);
+                }
             }
         } finally {
-            if (primary != null) safeRecycle(primary);
-            for (AccessibilityNodeInfo r : roots) safeRecycle(r);
+            for (WindowSlice ws : windows) safeRecycle(ws.root);
         }
 
         long elapsed = SystemClock.elapsedRealtime() - t0;
@@ -235,6 +280,7 @@ public final class UiEngine {
         res.put("sparse", sparse);
         res.put("truncated", stats[0] != 0);
         res.put("count", nodes.size());
+        res.put("window_count", windows.size());
         res.put("elapsed_ms", elapsed);
         res.put("rid_count", stats[2]);
         res.put("likely_compose", likelyCompose);
@@ -247,7 +293,8 @@ public final class UiEngine {
     }
 
     private void walk(AccessibilityNodeInfo node, int depth, int maxDepth, int maxNodes,
-                      boolean includeInvisible, Rect rect, List<Object> out, int[] stats) {
+                      boolean includeInvisible, Rect rect, List<Rect> higherBounds,
+                      List<Object> out, int[] stats) {
         if (node == null) return;
         if (out.size() >= maxNodes || depth > maxDepth) {
             stats[0] = 1;
@@ -257,6 +304,17 @@ public final class UiEngine {
         if (!includeInvisible && !node.isVisibleToUser()) return;
 
         node.getBoundsInScreen(rect);
+        boolean occludedByHigher = false;
+        if (!higherBounds.isEmpty() && rect.right > rect.left && rect.bottom > rect.top) {
+            int cx = (rect.left + rect.right) / 2;
+            int cy = (rect.top + rect.bottom) / 2;
+            for (Rect hb : higherBounds) {
+                if (hb.contains(cx, cy)) {
+                    occludedByHigher = true;
+                    break;
+                }
+            }
+        }
         String text = str(node.getText());
         String desc = str(node.getContentDescription());
         String rid = node.getViewIdResourceName() != null ? node.getViewIdResourceName() : "";
@@ -268,7 +326,7 @@ public final class UiEngine {
             stats[1]++;
         }
         String sRid = shortRid(rid);
-        if (!sRid.isEmpty() && !("content".equals(sRid) && "FrameLayout".equals(cls))) {
+        if (!occludedByHigher && !sRid.isEmpty() && !("content".equals(sRid) && "FrameLayout".equals(cls))) {
             stats[2]++;
         }
 
@@ -282,7 +340,7 @@ public final class UiEngine {
         if (node.isEnabled()) flags |= NODE_ENABLED;
 
         boolean hasBounds = rect.right > rect.left && rect.bottom > rect.top;
-        boolean meaningful = hasBounds && (!text.isEmpty() || !desc.isEmpty() || !rid.isEmpty()
+        boolean meaningful = !occludedByHigher && hasBounds && (!text.isEmpty() || !desc.isEmpty() || !rid.isEmpty()
                 || (flags & (NODE_CLICKABLE | NODE_EDITABLE | NODE_SCROLLABLE | NODE_CHECKABLE)) != 0);
 
         if (meaningful) {
@@ -319,7 +377,7 @@ public final class UiEngine {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 try {
-                    walk(child, depth + 1, maxDepth, maxNodes, includeInvisible, rect, out, stats);
+                    walk(child, depth + 1, maxDepth, maxNodes, includeInvisible, rect, higherBounds, out, stats);
                 } finally {
                     safeRecycle(child);
                 }
@@ -327,7 +385,7 @@ public final class UiEngine {
         }
     }
 
-    /** Semantic search returning matched nodes with bounds, center, and metadata. */
+    /** Semantic search returning matched nodes with bounds, center, and metadata (Z-order aware!). */
     public List<Map<String, Object>> findNodes(int displayId, String text, String desc,
                                                String rid, String cls, boolean exact, boolean clickableOnly) {
         UiAutomation inst = getAutomation();
@@ -339,16 +397,14 @@ public final class UiEngine {
         String rQ = norm(rid);
         String cQ = norm(cls);
 
-        List<AccessibilityNodeInfo> roots = getRootsForDisplay(inst, displayId);
+        List<WindowSlice> windows = getVisibleWindowsZOrdered(inst, displayId);
         Rect rect = new Rect();
         try {
-            for (AccessibilityNodeInfo r : roots) {
-                CharSequence rp = r.getPackageName();
-                if (rp != null && "com.android.systemui".equals(rp.toString())) continue;
-                findWalk(r, 0, 30, tQ, dQ, rQ, cQ, exact, clickableOnly, rect, matches);
+            for (WindowSlice ws : windows) {
+                findWalk(ws.root, 0, 30, tQ, dQ, rQ, cQ, exact, clickableOnly, rect, matches);
             }
         } finally {
-            for (AccessibilityNodeInfo r : roots) safeRecycle(r);
+            for (WindowSlice ws : windows) safeRecycle(ws.root);
         }
         return matches;
     }
