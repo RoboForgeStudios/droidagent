@@ -1,5 +1,6 @@
 mod adb;
 mod control;
+mod decoder;
 mod mcp;
 mod native_mirror;
 mod policy;
@@ -67,7 +68,9 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // 2 async worker threads are plenty for 2 sockets & MCP (saves RAM & context switches vs 16+)
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
 
@@ -219,7 +222,8 @@ fn main() -> Result<()> {
 
                 let meta = rt.video.meta();
                 println!(
-                    "video meta: enc={}x{} dev={}x{} frame_id={} fps={} bitrate={}kbps",
+                    "video meta: decoder={} enc={}x{} dev={}x{} frame_id={} fps={} bitrate={}kbps",
+                    meta.decoder_name,
                     meta.enc_width,
                     meta.enc_height,
                     meta.device_width,

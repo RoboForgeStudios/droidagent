@@ -1,9 +1,9 @@
+#[cfg(windows)]
+use crate::decoder::d3d11_share::GpuSharedFrame;
+use crate::decoder::{create_best_decoder, DecodedFrame, PixelLayout};
 use anyhow::{anyhow, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use jpeg_encoder::{ColorType, Encoder};
-use openh264::decoder::{Decoder, DecoderConfig, Flush};
-use openh264::formats::YUVSource;
-use openh264::OpenH264API;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,6 +32,7 @@ pub struct VideoMeta {
     pub changed_ratio: f32,
     pub fps: f32,
     pub bitrate_kbps: u32,
+    pub decoder_name: String,
 }
 
 #[derive(Clone)]
@@ -42,14 +43,7 @@ struct RingPacket {
 }
 
 struct LatestDecoded {
-    width: usize,
-    height: usize,
-    y_stride: usize,
-    u_stride: usize,
-    v_stride: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    frame: DecodedFrame,
     frame_id: u64,
     changed_ratio: f32,
     last_change_at: Instant,
@@ -70,6 +64,8 @@ type NotifyCb = Box<dyn Fn() + Send + Sync>;
 pub struct VideoHub {
     cache: Arc<Mutex<StreamCache>>,
     decoded: Arc<Mutex<Option<LatestDecoded>>>,
+    #[cfg(windows)]
+    gpu_share: Arc<Mutex<Option<Arc<Mutex<GpuSharedFrame>>>>>,
     repaint_cb: Arc<Mutex<Option<NotifyCb>>>,
     keyframe_cb: Arc<Mutex<Option<NotifyCb>>>,
     diff_enabled: Arc<AtomicBool>,
@@ -98,18 +94,23 @@ impl VideoHub {
                 changed_ratio: 1.0,
                 fps: 0.0,
                 bitrate_kbps: 0,
+                decoder_name: "initializing".into(),
             },
         }));
         let decoded: Arc<Mutex<Option<LatestDecoded>>> = Arc::new(Mutex::new(None));
+        #[cfg(windows)]
+        let gpu_share: Arc<Mutex<Option<Arc<Mutex<GpuSharedFrame>>>>> = Arc::new(Mutex::new(None));
         let repaint_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
         let keyframe_cb: Arc<Mutex<Option<NotifyCb>>> = Arc::new(Mutex::new(None));
         let diff_enabled = Arc::new(AtomicBool::new(false));
         let queued_nals = Arc::new(AtomicUsize::new(0));
 
-        // Dedicated OpenH264 decode thread with ZERO backlog drift!
+        // Dedicated Hardware/Fallback H.264 decode thread (zero backlog drift!)
         let (dec_tx, dec_rx) = std::sync::mpsc::channel::<(u8, Bytes)>();
         {
             let decoded_ref = decoded.clone();
+            #[cfg(windows)]
+            let gpu_share_ref = gpu_share.clone();
             let cache_ref = cache.clone();
             let repaint_ref = repaint_cb.clone();
             let keyframe_ref = keyframe_cb.clone();
@@ -117,24 +118,31 @@ impl VideoHub {
             let q_depth = queued_nals.clone();
             let notify = frame_notify.clone();
             std::thread::spawn(move || {
-                let cfg = DecoderConfig::new().flush_after_decode(Flush::NoFlush);
-                let mut decoder = match Decoder::with_api_config(OpenH264API::from_source(), cfg) {
+                let mut decoder = match create_best_decoder(init_w, init_h) {
                     Ok(d) => d,
                     Err(e) => {
-                        eprintln!("OpenH264 decoder init failed: {e:?}");
+                        eprintln!("H.264 decoder init failed: {e:?}");
                         return;
                     }
                 };
+                #[cfg(windows)]
+                {
+                    *gpu_share_ref.lock().unwrap() = decoder.gpu_share();
+                }
+                {
+                    let mut c = cache_ref.lock().unwrap();
+                    c.meta.decoder_name = decoder.name().to_string();
+                }
+
                 let mut prev_luma: Option<Vec<u8>> = None;
                 let mut frame_id: u64 = 0;
                 let mut skipping_to_key = false;
                 let mut last_kf_req = Instant::now() - Duration::from_secs(5);
+                let mut work_frame = DecodedFrame::default();
 
                 while let Ok((flags, nal)) = dec_rx.recv() {
                     let rem = q_depth.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
 
-                    // Prevent 30-second queue buildup completely! If software decode ever
-                    // falls > 10 frames behind a 60 FPS burst, jump cleanly to the next IDR.
                     if (flags & FLAG_CONFIG) == 0 {
                         if rem > 10 && !skipping_to_key {
                             skipping_to_key = true;
@@ -154,48 +162,24 @@ impl VideoHub {
                         }
                     }
 
-                    if let Ok(Some(yuv)) = decoder.decode(&nal) {
-                        let (w, h) = yuv.dimensions();
-                        if w == 0 || h == 0 {
+                    if let Ok(true) = decoder.decode(flags, &nal, &mut work_frame) {
+                        if work_frame.width == 0 || work_frame.height == 0 {
                             continue;
                         }
-                        let (y_stride, u_stride, v_stride) = yuv.strides();
-                        let y_plane = yuv.y();
-                        let u_plane = yuv.u();
-                        let v_plane = yuv.v();
-
-                        // Only run 64x64 luma diff when an AI/MCP settle check needs it
                         let ratio = if diff_flag.load(Ordering::Relaxed) {
-                            let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
-                            let mut diff_px = 0usize;
-                            for dy in 0..DIFF_SIZE {
-                                let sy = dy * h / DIFF_SIZE;
-                                let row_off = sy * y_stride;
-                                for dx in 0..DIFF_SIZE {
-                                    let sx = dx * w / DIFF_SIZE;
-                                    let val = y_plane[row_off + sx];
-                                    let idx = dy * DIFF_SIZE + dx;
-                                    small[idx] = val;
-                                    if let Some(ref prev) = prev_luma {
-                                        if (prev[idx] as i16 - val as i16).abs() > 12 {
-                                            diff_px += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            let r = if prev_luma.is_some() {
-                                diff_px as f32 / (DIFF_SIZE * DIFF_SIZE) as f32
-                            } else {
-                                1.0
-                            };
-                            prev_luma = Some(small);
-                            r
+                            compute_luma_diff(
+                                &work_frame,
+                                #[cfg(windows)]
+                                decoder.gpu_share().as_ref(),
+                                &mut prev_luma,
+                            )
                         } else {
                             0.0
                         };
 
                         frame_id += 1;
                         let now = Instant::now();
+                        // Zero-copy swap between decode buffer and shared latest buffer!
                         {
                             let mut d = decoded_ref.lock().unwrap();
                             let last_change = if ratio >= 0.008 {
@@ -204,30 +188,15 @@ impl VideoHub {
                                 d.as_ref().map(|x| x.last_change_at).unwrap_or(now)
                             };
                             if let Some(ref mut prev) = *d {
-                                prev.width = w;
-                                prev.height = h;
-                                prev.y_stride = y_stride;
-                                prev.u_stride = u_stride;
-                                prev.v_stride = v_stride;
-                                prev.y.clear();
-                                prev.y.extend_from_slice(y_plane);
-                                prev.u.clear();
-                                prev.u.extend_from_slice(u_plane);
-                                prev.v.clear();
-                                prev.v.extend_from_slice(v_plane);
+                                std::mem::swap(&mut prev.frame, &mut work_frame);
                                 prev.frame_id = frame_id;
                                 prev.changed_ratio = ratio;
                                 prev.last_change_at = last_change;
                             } else {
+                                let mut fresh = DecodedFrame::default();
+                                std::mem::swap(&mut fresh, &mut work_frame);
                                 *d = Some(LatestDecoded {
-                                    width: w,
-                                    height: h,
-                                    y_stride,
-                                    u_stride,
-                                    v_stride,
-                                    y: y_plane.to_vec(),
-                                    u: u_plane.to_vec(),
-                                    v: v_plane.to_vec(),
+                                    frame: fresh,
                                     frame_id,
                                     changed_ratio: ratio,
                                     last_change_at: last_change,
@@ -251,6 +220,8 @@ impl VideoHub {
         let hub = Arc::new(Self {
             cache: cache.clone(),
             decoded,
+            #[cfg(windows)]
+            gpu_share,
             repaint_cb,
             keyframe_cb,
             diff_enabled,
@@ -336,18 +307,15 @@ impl VideoHub {
                     };
                     let raw_bytes = Bytes::from(payload);
 
-                    // 1. Feed native OpenH264 decoder with depth tracking
                     q_depth_tx.fetch_add(1, Ordering::Relaxed);
                     let _ = dec_tx.send((flags, raw_bytes.clone()));
 
-                    // 2. Broadcast to optional --web WebSocket clients
                     if has_ws {
                         if let Some(ref wb) = ws_bytes {
                             let _ = ws_tx.send(wb.clone());
                         }
                     }
 
-                    // 3. Compact 8 MB ring buffer & telemetry (zero duplicate GOP when native-only!)
                     stat_frames += 1;
                     stat_bytes += len;
                     let now = Instant::now();
@@ -402,6 +370,11 @@ impl VideoHub {
         hub
     }
 
+    #[cfg(windows)]
+    pub fn gpu_share(&self) -> Option<Arc<Mutex<GpuSharedFrame>>> {
+        self.gpu_share.lock().unwrap().clone()
+    }
+
     pub fn set_repaint_callback(&self, cb: NotifyCb) {
         *self.repaint_cb.lock().unwrap() = Some(cb);
     }
@@ -410,25 +383,28 @@ impl VideoHub {
         *self.keyframe_cb.lock().unwrap() = Some(cb);
     }
 
-    /// Zero-copy read access to the latest YUV420 planes for direct GPU shader upload.
+    /// Zero-copy read access to the latest NV12 or I420 planes for direct GPU shader upload.
     pub fn with_latest_yuv<F>(&self, last_fid: u64, f: F)
     where
-        F: FnOnce(u64, usize, usize, usize, usize, usize, &[u8], &[u8], &[u8]),
+        F: FnOnce(u64, PixelLayout, usize, usize, usize, usize, usize, &[u8], &[u8], &[u8]),
     {
         let guard = self.decoded.lock().unwrap();
         if let Some(ref d) = *guard {
-            if d.frame_id != last_fid && d.width > 0 && d.height > 0 {
-                f(
-                    d.frame_id,
-                    d.width,
-                    d.height,
-                    d.y_stride,
-                    d.u_stride,
-                    d.v_stride,
-                    &d.y,
-                    &d.u,
-                    &d.v,
-                );
+            if d.frame_id != last_fid && d.frame.width > 0 && d.frame.height > 0 {
+                if let Some(layout) = d.frame.layout {
+                    f(
+                        d.frame_id,
+                        layout,
+                        d.frame.width,
+                        d.frame.height,
+                        d.frame.y_stride,
+                        d.frame.u_stride,
+                        d.frame.v_stride,
+                        &d.frame.y,
+                        &d.frame.u,
+                        &d.frame.v,
+                    );
+                }
             }
         }
     }
@@ -480,79 +456,160 @@ impl VideoHub {
         result
     }
 
-    /// On-demand RGBA8 snapshot (used ONLY when copying a screenshot to the clipboard via Ctrl+S!).
+    /// On-demand RGBA8 snapshot supporting Zero-Copy VRAM (2-3ms!), NV12, and I420 for Ctrl+S!
     pub fn grab_rgba_snapshot(&self) -> Option<(usize, usize, Vec<u8>)> {
+        #[cfg(windows)]
+        if let Some(share_arc) = self.gpu_share() {
+            let mut share = share_arc.lock().unwrap();
+            if share.frame_id > 0 {
+                if let Some(res) = share.readback_rgba() {
+                    return Some(res);
+                }
+            }
+        }
+
         let guard = self.decoded.lock().unwrap();
         let d = guard.as_ref()?;
-        let w = d.width;
-        let h = d.height;
+        let layout = d.frame.layout?;
+        let w = d.frame.width;
+        let h = d.frame.height;
         let mut dst = vec![255u8; w * h * 4];
-        let ys = d.y_stride;
-        let us = d.u_stride;
-        let vs = d.v_stride;
+        let ys = d.frame.y_stride;
+        let us = d.frame.u_stride;
+        let vs = d.frame.v_stride;
+
         for row in 0..h {
-            let y_row = &d.y[row * ys..row * ys + w];
+            let y_row = &d.frame.y[row * ys..row * ys + w];
             let uv_row = row >> 1;
-            let u_row = &d.u[uv_row * us..uv_row * us + ((w + 1) >> 1)];
-            let v_row = &d.v[uv_row * vs..uv_row * vs + ((w + 1) >> 1)];
             let out_row = &mut dst[row * w * 4..(row + 1) * w * 4];
-            for col in 0..w {
-                let c = (y_row[col] as i32 - 16).max(0) * 298;
-                let cb = u_row[col >> 1] as i32 - 128;
-                let cr = v_row[col >> 1] as i32 - 128;
-                let p = col * 4;
-                out_row[p] = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
-                out_row[p + 1] = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
-                out_row[p + 2] = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+            match layout {
+                PixelLayout::Nv12 => {
+                    let uv_line = &d.frame.u[uv_row * us..uv_row * us + w];
+                    for col in 0..w {
+                        let c = (y_row[col] as i32 - 16).max(0) * 298;
+                        let uv_i = col & !1;
+                        let cb = uv_line[uv_i] as i32 - 128;
+                        let cr = uv_line[uv_i + 1] as i32 - 128;
+                        let p = col * 4;
+                        out_row[p] = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                        out_row[p + 1] = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                        out_row[p + 2] = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+                    }
+                }
+                PixelLayout::I420 => {
+                    let u_row = &d.frame.u[uv_row * us..uv_row * us + ((w + 1) >> 1)];
+                    let v_row = &d.frame.v[uv_row * vs..uv_row * vs + ((w + 1) >> 1)];
+                    for col in 0..w {
+                        let c = (y_row[col] as i32 - 16).max(0) * 298;
+                        let cb = u_row[col >> 1] as i32 - 128;
+                        let cr = v_row[col >> 1] as i32 - 128;
+                        let p = col * 4;
+                        out_row[p] = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                        out_row[p + 1] = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                        out_row[p + 2] = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+                    }
+                }
+                PixelLayout::GpuShared => return None,
             }
         }
         Some((w, h, dst))
     }
 
-    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~10ms, zero device round-trip!).
+    /// Encode latest frame directly to JPEG in RAM (~8-12ms, zero device round-trip!).
     pub fn grab_jpeg(&self, quality: u8, max_size: u32) -> Result<(Vec<u8>, VideoMeta)> {
-        let (w, h, ys, us, vs, y_buf, u_buf, v_buf, fid, ratio) = {
+        // Fast on-demand VRAM readback path on Windows
+        #[cfg(windows)]
+        if let Some(share_arc) = self.gpu_share() {
+            let maybe_rgba = {
+                let mut share = share_arc.lock().unwrap();
+                if share.frame_id > 0 {
+                    share.readback_rgba()
+                } else {
+                    None
+                }
+            };
+            if let Some((w, h, rgba)) = maybe_rgba {
+                let (out_w, out_h) = compute_scaled_size(w, h, max_size);
+                let mut rgb = vec![0u8; out_w * out_h * 3];
+                for dy in 0..out_h {
+                    let sy = dy * h / out_h;
+                    let src_row = sy * w * 4;
+                    let dst_row = dy * out_w * 3;
+                    for dx in 0..out_w {
+                        let sx = dx * w / out_w;
+                        let s = src_row + sx * 4;
+                        let d = dst_row + dx * 3;
+                        rgb[d] = rgba[s];
+                        rgb[d + 1] = rgba[s + 1];
+                        rgb[d + 2] = rgba[s + 2];
+                    }
+                }
+                let mut jpeg = Vec::with_capacity(65536);
+                let encoder = Encoder::new(&mut jpeg, quality.clamp(15, 95));
+                encoder
+                    .encode(&rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+                    .map_err(|e| anyhow!("JPEG encode failed: {e}"))?;
+                return Ok((jpeg, self.meta()));
+            }
+        }
+
+        let (layout, w, h, ys, us, vs, y_buf, u_buf, v_buf, fid, ratio) = {
             let guard = self.decoded.lock().unwrap();
             let d = guard
                 .as_ref()
                 .ok_or_else(|| anyhow!("No decoded video frame available yet"))?;
+            let layout = d
+                .frame
+                .layout
+                .ok_or_else(|| anyhow!("No pixel layout yet"))?;
             (
-                d.width,
-                d.height,
-                d.y_stride,
-                d.u_stride,
-                d.v_stride,
-                d.y.clone(),
-                d.u.clone(),
-                d.v.clone(),
+                layout,
+                d.frame.width,
+                d.frame.height,
+                d.frame.y_stride,
+                d.frame.u_stride,
+                d.frame.v_stride,
+                d.frame.y.clone(),
+                d.frame.u.clone(),
+                d.frame.v.clone(),
                 d.frame_id,
                 d.changed_ratio,
             )
         };
 
-        let (out_w, out_h) = if max_size > 0 && (w.max(h) as u32) > max_size {
-            let scale = max_size as f32 / (w.max(h) as f32);
-            (
-                ((w as f32 * scale).round() as usize).max(2),
-                ((h as f32 * scale).round() as usize).max(2),
-            )
-        } else {
-            (w, h)
-        };
-
+        let (out_w, out_h) = compute_scaled_size(w, h, max_size);
         let mut ycbcr = vec![0u8; out_w * out_h * 3];
         for dy in 0..out_h {
             let sy = dy * h / out_h;
             let y_row = sy * ys;
-            let u_row = (sy >> 1) * us;
-            let v_row = (sy >> 1) * vs;
+            let uv_row = sy >> 1;
             let dst_row = dy * out_w * 3;
-            for dx in 0..out_w {
-                let sx = dx * w / out_w;
-                let dst = dst_row + dx * 3;
-                ycbcr[dst] = y_buf[y_row + sx];
-                ycbcr[dst + 1] = u_buf[u_row + (sx >> 1)];
-                ycbcr[dst + 2] = v_buf[v_row + (sx >> 1)];
+            match layout {
+                PixelLayout::Nv12 => {
+                    let uv_base = uv_row * us;
+                    for dx in 0..out_w {
+                        let sx = dx * w / out_w;
+                        let dst = dst_row + dx * 3;
+                        let uvi = uv_base + (sx & !1);
+                        ycbcr[dst] = y_buf[y_row + sx];
+                        ycbcr[dst + 1] = u_buf[uvi];
+                        ycbcr[dst + 2] = u_buf[uvi + 1];
+                    }
+                }
+                PixelLayout::I420 => {
+                    let u_row = uv_row * us;
+                    let v_row = uv_row * vs;
+                    for dx in 0..out_w {
+                        let sx = dx * w / out_w;
+                        let dst = dst_row + dx * 3;
+                        ycbcr[dst] = y_buf[y_row + sx];
+                        ycbcr[dst + 1] = u_buf[u_row + (sx >> 1)];
+                        ycbcr[dst + 2] = v_buf[v_row + (sx >> 1)];
+                    }
+                }
+                PixelLayout::GpuShared => {
+                    return Err(anyhow!("GPU shared frame unavailable for CPU fallback"));
+                }
             }
         }
 
@@ -601,4 +658,85 @@ impl VideoHub {
         }
         Ok(out)
     }
+}
+
+fn compute_scaled_size(w: usize, h: usize, max_size: u32) -> (usize, usize) {
+    if max_size > 0 && (w.max(h) as u32) > max_size {
+        let scale = max_size as f32 / (w.max(h) as f32);
+        (
+            ((w as f32 * scale).round() as usize).max(2),
+            ((h as f32 * scale).round() as usize).max(2),
+        )
+    } else {
+        (w, h)
+    }
+}
+
+fn compute_luma_diff(
+    frame: &DecodedFrame,
+    #[cfg(windows)] gpu_share: Option<&Arc<Mutex<GpuSharedFrame>>>,
+    prev_luma: &mut Option<Vec<u8>>,
+) -> f32 {
+    let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
+    let mut diff_px = 0usize;
+
+    if frame.layout == Some(PixelLayout::GpuShared) {
+        #[cfg(windows)]
+        {
+            let Some(share) = gpu_share else {
+                return 0.0;
+            };
+            let Some((w, h, rgba)) = share.lock().unwrap().readback_rgba() else {
+                return 0.0;
+            };
+            for dy in 0..DIFF_SIZE {
+                let sy = dy * h / DIFF_SIZE;
+                let row_off = sy * w * 4;
+                for dx in 0..DIFF_SIZE {
+                    let sx = dx * w / DIFF_SIZE;
+                    let p = row_off + sx * 4;
+                    let val = ((rgba[p] as u16 * 77 + rgba[p + 1] as u16 * 150 + rgba[p + 2] as u16 * 29) >> 8) as u8;
+                    let idx = dy * DIFF_SIZE + dx;
+                    small[idx] = val;
+                    if let Some(ref prev) = prev_luma {
+                        if (prev[idx] as i16 - val as i16).abs() > 12 {
+                            diff_px += 1;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        return 0.0;
+    } else {
+        let w = frame.width;
+        let h = frame.height;
+        let ys = frame.y_stride;
+        if ys == 0 || frame.y.len() < h * ys {
+            return 0.0;
+        }
+        for dy in 0..DIFF_SIZE {
+            let sy = dy * h / DIFF_SIZE;
+            let row_off = sy * ys;
+            for dx in 0..DIFF_SIZE {
+                let sx = dx * w / DIFF_SIZE;
+                let val = frame.y[row_off + sx];
+                let idx = dy * DIFF_SIZE + dx;
+                small[idx] = val;
+                if let Some(ref prev) = prev_luma {
+                    if (prev[idx] as i16 - val as i16).abs() > 12 {
+                        diff_px += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let r = if prev_luma.is_some() {
+        diff_px as f32 / (DIFF_SIZE * DIFF_SIZE) as f32
+    } else {
+        1.0
+    };
+    *prev_luma = Some(small);
+    r
 }

@@ -364,6 +364,13 @@ impl NativeMirrorApp {
     }
 
     fn sync_events_to_ghost(&mut self) {
+        if self.rt.latest_event_seq() <= self.last_event_seq {
+            if !self.marks.is_empty() {
+                self.marks
+                    .retain(|m| m.created.elapsed() < Duration::from_millis(750));
+            }
+            return;
+        }
         for ev in self.rt.recent_events() {
             if ev.seq <= self.last_event_seq {
                 continue;

@@ -111,6 +111,10 @@ impl AgentRuntime {
         self.events.lock().unwrap().iter().cloned().collect()
     }
 
+    pub fn latest_event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::Relaxed)
+    }
+
     pub fn last_ui(&self) -> Value {
         self.last_ui.lock().unwrap().clone()
     }

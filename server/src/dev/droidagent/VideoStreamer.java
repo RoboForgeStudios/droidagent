@@ -164,12 +164,17 @@ public final class VideoStreamer {
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
             fmt.setFloat("max-fps-to-encoder", (float) maxFps);
+            if (Build.VERSION.SDK_INT >= 29) {
+                fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            }
             if (Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
-            // Constrained Baseline guarantees 0 B-frames & universal OpenH264/WebCodecs decoding
-            fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42);
+            // Main Profile Level 5.1 with 0 B-frames: universally hardware-accelerated by
+            // Windows DXVA/D3D11 NVDEC/QuickSync/VCN, macOS VideoToolbox, Linux VA-API, & OpenH264!
+            // (Unconstrained Baseline profile_idc=66 set1=0 is rejected by DXVA hardware decoders!)
+            fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileMain);
+            fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel51);
 
             Surface inputSurface = null;
             DisplayUtil.MirrorHandle mirror = null;
