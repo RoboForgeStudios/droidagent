@@ -33,7 +33,7 @@ enum Commands {
         display_id: u32,
         #[arg(long, default_value_t = 0)]
         max_size: u32,
-        #[arg(long, default_value_t = 8_000_000)]
+        #[arg(long, default_value_t = 12_000_000)]
         bit_rate: u32,
         #[arg(long, default_value_t = 60)]
         max_fps: u32,

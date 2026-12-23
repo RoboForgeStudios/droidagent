@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" translate="no" class="notranslate">
 <head>
 <meta charset="utf-8" />
+<meta name="google" content="notranslate" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>droidagent</title>
 <style>
@@ -483,11 +484,20 @@ function connectVideo() {
       }
       if (!decoder || decoder.state !== 'configured') return;
       if (waitingForKey) { if (!isKey) return; waitingForKey = false; }
-      if (!isKey && decoder.decodeQueueSize > 3) return;
+      // NEVER drop a single P-frame in H.264 (causes reference smearing/artifacts)!
+      // Only recover cleanly via a fresh IDR keyframe if severe backpressure occurs.
+      if (!isKey && decoder.decodeQueueSize > 16) {
+        waitingForKey = true;
+        if (ctrlWs && ctrlWs.readyState === 1) ctrlWs.send(JSON.stringify({ type: 'keyframe' }));
+        return;
+      }
       const chunkData = (isKey && configNal) ? concatBytes(configNal, payload) : payload;
       try {
         decoder.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp: ptsUs, data: chunkData }));
-      } catch { waitingForKey = true; }
+      } catch {
+        waitingForKey = true;
+        if (ctrlWs && ctrlWs.readyState === 1) ctrlWs.send(JSON.stringify({ type: 'keyframe' }));
+      }
     }
   };
   videoWs.onclose = () => {

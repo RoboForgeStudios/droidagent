@@ -255,13 +255,26 @@ pub fn launch_desktop_window(url: &str, width: u32, height: u32, browser_tab: bo
     if !browser_tab {
         let candidates = find_chromium_browsers();
         let profile_dir = std::env::temp_dir().join("droidagent-app-profile");
+        // Pre-seed Chromium/Edge preferences so Translate / First-Run popups NEVER appear!
+        let default_dir = profile_dir.join("Default");
+        let _ = std::fs::create_dir_all(&default_dir);
+        let prefs_path = default_dir.join("Preferences");
+        if !prefs_path.exists() {
+            let _ = std::fs::write(
+                &prefs_path,
+                r#"{"translate":{"enabled":false},"browser":{"check_default_browser":false},"profile":{"exit_type":"Normal"}}"#,
+            );
+        }
         for bin in candidates {
             let mut cmd = Command::new(&bin);
             cmd.arg(format!("--app={url}"))
                 .arg(format!("--window-size={width},{height}"))
                 .arg(format!("--user-data-dir={}", profile_dir.display()))
                 .arg("--no-first-run")
-                .arg("--disable-features=TranslateUI");
+                .arg("--no-default-browser-check")
+                .arg("--disable-sync")
+                .arg("--disable-translate")
+                .arg("--disable-features=Translate,TranslateUI,msEdgeTranslate,EdgeTranslate");
             if cmd.spawn().is_ok() {
                 return true;
             }

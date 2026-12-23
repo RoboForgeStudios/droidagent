@@ -42,7 +42,12 @@ struct RingPacket {
 struct LatestDecoded {
     width: usize,
     height: usize,
-    rgb: Vec<u8>,
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
     frame_id: u64,
     changed_ratio: f32,
     last_change_at: Instant,
@@ -67,7 +72,7 @@ pub struct VideoHub {
 
 impl VideoHub {
     pub fn start(video_port: u16, init_w: u32, init_h: u32) -> Arc<Self> {
-        let (ws_tx, _) = broadcast::channel::<Bytes>(128);
+        let (ws_tx, _) = broadcast::channel::<Bytes>(512);
         let (frame_notify, _) = watch::channel::<u64>(0);
 
         let cache = Arc::new(Mutex::new(StreamCache {
@@ -141,9 +146,11 @@ impl VideoHub {
                         prev_luma = Some(small);
                         frame_id += 1;
 
-                        let mut rgb = vec![0u8; w * h * 3];
-                        yuv.write_rgb8(&mut rgb);
-
+                        // Zero RGB conversion during streaming! Store compact YUV420 planes
+                        // (reusing allocations) and only convert to RGB/JPEG when grab_jpeg() is called.
+                        let (y_stride, u_stride, v_stride) = yuv.strides();
+                        let u_plane = yuv.u();
+                        let v_plane = yuv.v();
                         let now = Instant::now();
                         {
                             let mut d = decoded_ref.lock().unwrap();
@@ -152,14 +159,36 @@ impl VideoHub {
                             } else {
                                 d.as_ref().map(|x| x.last_change_at).unwrap_or(now)
                             };
-                            *d = Some(LatestDecoded {
-                                width: w,
-                                height: h,
-                                rgb,
-                                frame_id,
-                                changed_ratio: ratio,
-                                last_change_at: last_change,
-                            });
+                            if let Some(ref mut prev) = *d {
+                                prev.width = w;
+                                prev.height = h;
+                                prev.y_stride = y_stride;
+                                prev.u_stride = u_stride;
+                                prev.v_stride = v_stride;
+                                prev.y.clear();
+                                prev.y.extend_from_slice(y_plane);
+                                prev.u.clear();
+                                prev.u.extend_from_slice(u_plane);
+                                prev.v.clear();
+                                prev.v.extend_from_slice(v_plane);
+                                prev.frame_id = frame_id;
+                                prev.changed_ratio = ratio;
+                                prev.last_change_at = last_change;
+                            } else {
+                                *d = Some(LatestDecoded {
+                                    width: w,
+                                    height: h,
+                                    y_stride,
+                                    u_stride,
+                                    v_stride,
+                                    y: y_plane.to_vec(),
+                                    u: u_plane.to_vec(),
+                                    v: v_plane.to_vec(),
+                                    frame_id,
+                                    changed_ratio: ratio,
+                                    last_change_at: last_change,
+                                });
+                            }
                         }
                         {
                             let mut c = cache_ref.lock().unwrap();
@@ -352,39 +381,58 @@ impl VideoHub {
         (false, fid)
     }
 
-    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~5-10ms, zero device round-trip!).
+    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~6-10ms, zero device round-trip!).
     pub fn grab_jpeg(&self, quality: u8, max_size: u32) -> Result<(Vec<u8>, VideoMeta)> {
-        let (w, h, rgb, fid, ratio) = {
+        let (w, h, ys, us, vs, y_buf, u_buf, v_buf, fid, ratio) = {
             let guard = self.decoded.lock().unwrap();
             let d = guard
                 .as_ref()
                 .ok_or_else(|| anyhow!("No decoded video frame available yet"))?;
-            (d.width, d.height, d.rgb.clone(), d.frame_id, d.changed_ratio)
+            (
+                d.width,
+                d.height,
+                d.y_stride,
+                d.u_stride,
+                d.v_stride,
+                d.y.clone(),
+                d.u.clone(),
+                d.v.clone(),
+                d.frame_id,
+                d.changed_ratio,
+            )
         };
 
-        let (out_w, out_h, out_rgb) = if max_size > 0 && (w.max(h) as u32) > max_size {
+        let (out_w, out_h) = if max_size > 0 && (w.max(h) as u32) > max_size {
             let scale = max_size as f32 / (w.max(h) as f32);
-            let nw = ((w as f32 * scale).round() as usize).max(2);
-            let nh = ((h as f32 * scale).round() as usize).max(2);
-            let mut resized = vec![0u8; nw * nh * 3];
-            for y in 0..nh {
-                let sy = y * h / nh;
-                for x in 0..nw {
-                    let sx = x * w / nw;
-                    let src = (sy * w + sx) * 3;
-                    let dst = (y * nw + x) * 3;
-                    resized[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
-                }
-            }
-            (nw, nh, resized)
+            (
+                ((w as f32 * scale).round() as usize).max(2),
+                ((h as f32 * scale).round() as usize).max(2),
+            )
         } else {
-            (w, h, rgb)
+            (w, h)
         };
+
+        // Direct YUV420 -> YCbCr (zero RGB math!) straight into jpeg-encoder!
+        let mut ycbcr = vec![0u8; out_w * out_h * 3];
+        for dy in 0..out_h {
+            let sy = dy * h / out_h;
+            let y_row = sy * ys;
+            let u_row = (sy >> 1) * us;
+            let v_row = (sy >> 1) * vs;
+            let dst_row = dy * out_w * 3;
+            for dx in 0..out_w {
+                let sx = dx * w / out_w;
+                let dst = dst_row + dx * 3;
+                ycbcr[dst] = y_buf[y_row + sx];
+                ycbcr[dst + 1] = u_buf[u_row + (sx >> 1)];
+                ycbcr[dst + 2] = v_buf[v_row + (sx >> 1)];
+            }
+        }
 
         let mut jpeg = Vec::with_capacity(65536);
         let encoder = Encoder::new(&mut jpeg, quality.clamp(15, 95));
         encoder
-            .encode(&out_rgb, out_w as u16, out_h as u16, ColorType::Rgb)
+            .encode(&ycbcr, out_w as u16, out_h as u16, ColorType::Ycbcr)
             .map_err(|e| anyhow!("JPEG encode failed: {e}"))?;
 
         let mut meta = self.meta();
