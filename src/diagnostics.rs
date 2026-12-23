@@ -276,15 +276,15 @@ fi"#
 
     // 5. Mode detection (Game/Canvas vs Compose vs Flutter vs Views)
     let nodes = parse_ui_nodes(ui_tree);
+    let rid_count = nodes
+        .iter()
+        .filter(|n| !n.rid.is_empty() && !(n.rid == "content" && short_cls(&n.cls) == "FrameLayout"))
+        .count();
     let likely_compose = ui_tree
         .get("likely_compose")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let rid_count = ui_tree
-        .get("rid_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(|| nodes.iter().filter(|n| !n.rid.is_empty()).count() as u64)
-        as usize;
+        .unwrap_or(false)
+        || is_likely_release_compose(&nodes);
     let clickable_count = nodes.iter().filter(|n| (n.flags & 1) != 0).count();
 
     let (mode, engine_hint) = detect_app_mode(&activity, &nodes, likely_compose, &logs);
@@ -560,21 +560,26 @@ fn parse_logcat(pid: &str, lines: &[&str]) -> LogSummary {
             sum.skipped_frames_count += 1;
         }
 
-        match level {
+        let entry = LogEntry {
+            ts,
+            level,
+            tag,
+            msg: msg_s,
+        };
+        if is_os_framework_noise(&entry) {
+            continue;
+        }
+
+        match entry.level {
             'E' | 'F' => sum.error_count += 1,
             'W' => sum.warn_count += 1,
             _ => {}
         }
 
-        parsed_all.push(LogEntry {
-            ts,
-            level,
-            tag,
-            msg: msg_s,
-        });
+        parsed_all.push(entry);
     }
 
-    // Prioritize high-signal entries (E/F/W + Choreographer + Unity/Godot/Flutter), keep last 40
+    // Prioritize high-signal entries (E/F/W + Choreographer + Unity/Godot/Flutter)
     let mut hi: Vec<LogEntry> = parsed_all
         .iter()
         .filter(|e| {
@@ -589,11 +594,137 @@ fn parse_logcat(pid: &str, lines: &[&str]) -> LogSummary {
     if hi.is_empty() {
         hi = parsed_all;
     }
-    if hi.len() > 40 {
-        hi = hi.split_off(hi.len() - 40);
+
+    // Deduplicate identical (level, tag, msg) lines so OS/app spam cannot crowd out real signals
+    let mut deduped = dedupe_log_entries(hi);
+    if deduped.len() > 40 {
+        deduped = deduped.split_off(deduped.len() - 40);
     }
-    sum.entries = hi;
+    sum.entries = deduped;
     sum
+}
+
+/// Filter benign Android OS/OEM framework spam (e.g. Android 17 `setRequestedFrameRate frameRate=NaN`)
+/// while NEVER suppressing crashes, ANRs, Choreographer skips, or app errors.
+fn is_os_framework_noise(e: &LogEntry) -> bool {
+    if matches!(e.level, 'E' | 'F') {
+        return false;
+    }
+    let m = e.msg.as_str();
+    if m.contains("setRequestedFrameRate") && m.contains("frameRate=NaN") {
+        return true;
+    }
+    if m.contains("libpenguin.so") {
+        return true;
+    }
+    if e.tag == "libc" && m.contains("Access denied finding property \"vendor.") {
+        return true;
+    }
+    if e.tag == "NaviWarn" && m.contains("StackPtr is not 8-byte aligned") {
+        return true;
+    }
+    false
+}
+
+/// Deduplicate repeated `(level, tag, msg)` entries, preserving latest timestamp & appending `(×N)`.
+fn dedupe_log_entries(entries: Vec<LogEntry>) -> Vec<LogEntry> {
+    let mut order: Vec<(char, String, String)> = Vec::new();
+    let mut map: std::collections::HashMap<(char, String, String), (String, usize)> =
+        std::collections::HashMap::new();
+    for e in entries {
+        let key = (e.level, e.tag, e.msg);
+        if let Some(slot) = map.get_mut(&key) {
+            slot.0 = e.ts;
+            slot.1 += 1;
+        } else {
+            map.insert(key.clone(), (e.ts, 1));
+            order.push(key);
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| {
+            let (ts, count) = map.remove(&key)?;
+            let msg = if count > 1 {
+                format!("{} (×{count})", key.2)
+            } else {
+                key.2
+            };
+            Some(LogEntry {
+                ts,
+                level: key.0,
+                tag: key.1,
+                msg,
+            })
+        })
+        .collect()
+}
+
+/// Detect R8-minified / release Jetpack Compose screens where `ComposeView` class names are stripped
+/// and Android exposes only Compose's minimal accessibility palette (`View`, `TextView`, `Button`, ...).
+fn is_likely_release_compose(nodes: &[ParsedNode]) -> bool {
+    let mut app_nodes = 0usize;
+    let mut classic_xml = 0usize;
+    let mut plain_view = 0usize;
+    let mut compose_palette = 0usize;
+
+    for n in nodes {
+        let cls = short_cls(&n.cls);
+        if cls == "FrameLayout" && n.rid == "content" {
+            continue;
+        }
+        if n.cls.contains("ComposeView")
+            || n.cls.contains("androidx.compose")
+            || n.cls.contains("AndroidComposeView")
+        {
+            return true;
+        }
+        app_nodes += 1;
+        match cls {
+            "LinearLayout"
+            | "RelativeLayout"
+            | "ConstraintLayout"
+            | "RecyclerView"
+            | "CoordinatorLayout"
+            | "FrameLayout"
+            | "ImageView"
+            | "ImageButton"
+            | "ListView"
+            | "GridLayout"
+            | "Toolbar"
+            | "WebView"
+            | "CardView"
+            | "NestedScrollView" => {
+                classic_xml += 1;
+            }
+            "View" => {
+                plain_view += 1;
+                compose_palette += 1;
+            }
+            "TextView"
+            | "Button"
+            | "EditText"
+            | "CheckBox"
+            | "RadioButton"
+            | "Switch"
+            | "ScrollView"
+            | "HorizontalScrollView"
+            | "SeekBar"
+            | "ProgressBar"
+            | "Spinner"
+            | "TabWidget"
+            | "Dialog"
+            | "AlertDialog" => {
+                compose_palette += 1;
+            }
+            _ => {}
+        }
+    }
+
+    app_nodes >= 5
+        && classic_xml == 0
+        && plain_view >= 2
+        && (compose_palette * 100 / app_nodes) >= 90
 }
 
 fn detect_app_mode(
@@ -720,8 +851,14 @@ pub fn run_ux_audit(
             });
         }
 
-        // 3. Unlabeled clickable icon (no text, desc, or rid)
-        if clickable && n.text.is_empty() && n.desc.is_empty() && n.rid.is_empty() && unlabeled_clicks < 3 {
+        // 3. Unlabeled clickable icon (no own text/desc/rid AND no labeled descendant inside bounds)
+        if clickable
+            && n.text.is_empty()
+            && n.desc.is_empty()
+            && n.rid.is_empty()
+            && descendant_label(n, nodes).is_none()
+            && unlabeled_clicks < 3
+        {
             unlabeled_clicks += 1;
             issues.push(UxIssue {
                 severity: "info".into(),
@@ -826,6 +963,129 @@ pub fn run_ux_audit(
         }
     }
 
+    // 7b. Overlapping distinct text elements (e.g. FAB text colliding with underlying header)
+    let text_nodes: Vec<&ParsedNode> = nodes
+        .iter()
+        .filter(|n| {
+            !n.text.trim().is_empty()
+                && (n.bounds[2] - n.bounds[0]) > 4
+                && (n.bounds[3] - n.bounds[1]) > 4
+        })
+        .collect();
+    let mut text_overlaps = 0usize;
+    let mut reported_text_pairs: Vec<[i32; 4]> = Vec::new();
+    'text_outer: for i in 0..text_nodes.len() {
+        for j in (i + 1)..text_nodes.len() {
+            let a = text_nodes[i];
+            let b = text_nodes[j];
+            if a.text.trim() == b.text.trim() {
+                continue;
+            }
+            if let Some((inter, ix)) = box_intersection(a.bounds, b.bounds) {
+                let area_a = box_area(a.bounds);
+                let area_b = box_area(b.bounds);
+                let pct = inter * 100 / area_a.min(area_b).max(1);
+                if pct >= 18 {
+                    text_overlaps += 1;
+                    reported_text_pairs.push(ix);
+                    issues.push(UxIssue {
+                        severity: "warn".into(),
+                        code: "text_overlap".into(),
+                        title: format!(
+                            "Overlapping text: \"{}\" × \"{}\"",
+                            truncate_str(&a.text, 20),
+                            truncate_str(&b.text, 20)
+                        ),
+                        detail: format!(
+                            "Text \"{}\" collides with \"{}\" ({pct}% overlap) at [{},{},{},{}].",
+                            truncate_str(&a.text, 32),
+                            truncate_str(&b.text, 32),
+                            ix[0],
+                            ix[1],
+                            ix[2],
+                            ix[3]
+                        ),
+                        bounds: Some(ix),
+                        selector: Some(make_selector(a)),
+                    });
+                    if text_overlaps >= 3 {
+                        break 'text_outer;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7c. Floating clickable / FAB obscuring underlying non-clickable text (e.g. FAB over section title)
+    let mut fab_overlaps = 0usize;
+    'fab_outer: for btn in nodes {
+        if (btn.flags & 1) == 0 {
+            continue;
+        }
+        let bw = btn.bounds[2] - btn.bounds[0];
+        let bh = btn.bounds[3] - btn.bounds[1];
+        let bw_dp = bw as f32 / dp_scale;
+        let bh_dp = bh as f32 / dp_scale;
+        if bw <= 4 || bh <= 4 || bw_dp > 340.0 || bh_dp > 160.0 {
+            continue;
+        }
+        let btn_label = if !btn.text.is_empty() {
+            format!("text=\"{}\"", truncate_str(&btn.text, 24))
+        } else if let Some(lbl) = descendant_label(btn, nodes) {
+            format!("clickable \"{}\"", truncate_str(&lbl, 24))
+        } else {
+            make_selector(btn)
+        };
+        for txt in &text_nodes {
+            if txt.idx == btn.idx || (txt.flags & 1) != 0 {
+                continue;
+            }
+            // Skip if text is cleanly contained inside this button (it's the button's own label/child)
+            if is_contained_in(txt.bounds, btn.bounds, 6) {
+                continue;
+            }
+            if let Some((inter, ix)) = box_intersection(btn.bounds, txt.bounds) {
+                let txt_area = box_area(txt.bounds).max(1);
+                let pct = inter * 100 / txt_area;
+                if (15..=88).contains(&pct) {
+                    // Avoid duplicate if already reported at the exact same intersection
+                    if reported_text_pairs.iter().any(|r| *r == ix) {
+                        continue;
+                    }
+                    fab_overlaps += 1;
+                    issues.push(UxIssue {
+                        severity: "warn".into(),
+                        code: "clickable_obscures_text".into(),
+                        title: format!(
+                            "Clickable {} overlaps \"{}\"",
+                            btn_label,
+                            truncate_str(&txt.text, 24)
+                        ),
+                        detail: format!(
+                            "{} at [{},{},{},{}] obscures {}% of text \"{}\" at [{},{},{},{}].",
+                            btn_label,
+                            btn.bounds[0],
+                            btn.bounds[1],
+                            btn.bounds[2],
+                            btn.bounds[3],
+                            pct,
+                            truncate_str(&txt.text, 36),
+                            txt.bounds[0],
+                            txt.bounds[1],
+                            txt.bounds[2],
+                            txt.bounds[3]
+                        ),
+                        bounds: Some(ix),
+                        selector: Some(make_selector(btn)),
+                    });
+                    if fab_overlaps >= 3 {
+                        break 'fab_outer;
+                    }
+                }
+            }
+        }
+    }
+
     // 8. Compose testTagsAsResourceId hint
     if likely_compose && rid_count == 0 && nodes.len() >= 4 {
         issues.push(UxIssue {
@@ -910,6 +1170,52 @@ fn make_selector(n: &ParsedNode) -> String {
     } else {
         format!("#{} {}", n.idx, short_cls(&n.cls))
     }
+}
+
+fn box_area(b: [i32; 4]) -> i64 {
+    (b[2] - b[0]).max(0) as i64 * (b[3] - b[1]).max(0) as i64
+}
+
+fn box_intersection(a: [i32; 4], b: [i32; 4]) -> Option<(i64, [i32; 4])> {
+    let ix1 = a[0].max(b[0]);
+    let iy1 = a[1].max(b[1]);
+    let ix2 = a[2].min(b[2]);
+    let iy2 = a[3].min(b[3]);
+    if ix2 > ix1 && iy2 > iy1 {
+        let area = (ix2 - ix1) as i64 * (iy2 - iy1) as i64;
+        Some((area, [ix1, iy1, ix2, iy2]))
+    } else {
+        None
+    }
+}
+
+fn is_contained_in(inner: [i32; 4], outer: [i32; 4], tol: i32) -> bool {
+    inner[0] >= outer[0] - tol
+        && inner[1] >= outer[1] - tol
+        && inner[2] <= outer[2] + tol
+        && inner[3] <= outer[3] + tol
+}
+
+/// Check if a clickable container (e.g. Compose Tab / Card / BottomNav item) already wraps a labeled descendant.
+fn descendant_label(parent: &ParsedNode, nodes: &[ParsedNode]) -> Option<String> {
+    let p_area = box_area(parent.bounds);
+    for c in nodes {
+        if c.idx == parent.idx {
+            continue;
+        }
+        let lbl = if !c.text.trim().is_empty() {
+            c.text.trim()
+        } else if !c.desc.trim().is_empty() {
+            c.desc.trim()
+        } else {
+            continue;
+        };
+        let c_area = box_area(c.bounds);
+        if c_area > 0 && c_area <= p_area && is_contained_in(c.bounds, parent.bounds, 6) {
+            return Some(lbl.to_string());
+        }
+    }
+    None
 }
 
 fn short_cls(cls: &str) -> &str {
@@ -1019,4 +1325,65 @@ pub fn format_ai_review_markdown(
 
     md.push_str("\n> Please inspect the attached screen/vitals/logs and list concrete bugs, performance bottlenecks, UX improvements, and exact code fixes.\n");
     md
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(idx: usize, text: &str, rid: &str, cls: &str, bounds: [i32; 4], flags: u64) -> ParsedNode {
+        ParsedNode {
+            idx,
+            text: text.into(),
+            desc: String::new(),
+            rid: rid.into(),
+            cls: cls.into(),
+            bounds,
+            flags,
+        }
+    }
+
+    #[test]
+    fn detects_r8_release_compose_and_suppresses_tab_a11y_false_positives() {
+        let nodes = vec![
+            node(0, "", "content", "FrameLayout", [0, 0, 1080, 2340], 64),
+            node(1, "", "", "View", [0, 290, 1080, 434], 66),
+            node(2, "", "", "View", [0, 290, 234, 434], 65),
+            node(3, "Read", "", "TextView", [54, 332, 145, 392], 64),
+            node(4, "", "", "View", [234, 290, 504, 434], 65),
+            node(5, "Write", "", "TextView", [322, 332, 416, 392], 64),
+            node(6, "Your Active ReTag Triggers (0)", "", "TextView", [48, 1820, 714, 1886], 64),
+            node(7, "", "", "View", [328, 1839, 1032, 2007], 65),
+        ];
+        assert!(is_likely_release_compose(&nodes));
+
+        let issues = run_ux_audit(&nodes, AppMode::Compose, true, 0, None, 1080, 2340, 480);
+        // Tabs #2 ("Read") and #4 ("Write") must NOT trigger missing_a11y_label
+        assert!(!issues.iter().any(|i| i.code == "missing_a11y_label" && i.selector.as_deref() == Some("#2 View")));
+        assert!(!issues.iter().any(|i| i.code == "missing_a11y_label" && i.selector.as_deref() == Some("#4 View")));
+        // Floating clickable #7 overlapping TextView #6 MUST be caught!
+        assert!(issues.iter().any(|i| i.code == "clickable_obscures_text"));
+        // Compose missing testTags hint MUST fire!
+        assert!(issues.iter().any(|i| i.code == "compose_missing_testtags"));
+    }
+
+    #[test]
+    fn filters_android17_framerate_nan_and_deduplicates_logcat() {
+        let lines = vec![
+            "12-23 13:24:22.100 W/VRI[Main]( 100): setRequestedFrameRate frameRate=NaN",
+            "12-23 13:24:22.101 W/VRI[Main]( 100): setRequestedFrameRate frameRate=NaN",
+            "12-23 13:24:22.102 W/libc( 100): Access denied finding property \"vendor.display.enable_optimal_refresh_rate\"",
+            "12-23 13:24:22.110 W/MyApp( 100): Retrying NFC transceive",
+            "12-23 13:24:22.120 W/MyApp( 100): Retrying NFC transceive",
+            "12-23 13:24:22.130 W/MyApp( 100): Retrying NFC transceive",
+            "12-23 13:24:22.140 E/MyApp( 100): TagLostException",
+        ];
+        let sum = parse_logcat("100", &lines);
+        assert_eq!(sum.error_count, 1);
+        assert_eq!(sum.warn_count, 3);
+        assert_eq!(sum.entries.len(), 2);
+        assert_eq!(sum.entries[0].msg, "Retrying NFC transceive (×3)");
+        assert_eq!(sum.entries[0].ts, "13:24:22.130");
+        assert_eq!(sum.entries[1].msg, "TagLostException");
+    }
 }

@@ -204,7 +204,7 @@ public final class UiEngine {
         }
 
         List<Object> nodes = new ArrayList<>();
-        int[] stats = new int[4]; // [truncated, composeHint, ridCount, totalWalked]
+        int[] stats = new int[6]; // [truncated, composeHint, appRidCount, totalWalked, classicXmlMeaningful, plainViewMeaningful]
         Rect rect = new Rect();
         try {
             if (primary != null) {
@@ -228,6 +228,8 @@ public final class UiEngine {
 
         long elapsed = SystemClock.elapsedRealtime() - t0;
         boolean sparse = nodes.size() <= 2;
+        boolean likelyCompose = stats[1] > 0
+                || (nodes.size() >= 5 && stats[4] == 0 && stats[5] >= 2);
         res.put("pkg", pkg);
         res.put("display_id", displayId);
         res.put("sparse", sparse);
@@ -235,8 +237,8 @@ public final class UiEngine {
         res.put("count", nodes.size());
         res.put("elapsed_ms", elapsed);
         res.put("rid_count", stats[2]);
-        res.put("likely_compose", stats[1] > 0);
-        if (stats[1] > 0 && stats[2] == 0 && nodes.size() >= 3) {
+        res.put("likely_compose", likelyCompose);
+        if (likelyCompose && stats[2] == 0 && nodes.size() >= 3) {
             res.put("compose_hint",
                     "No resource_ids exposed. Add Modifier.semantics { testTagsAsResourceId = true } on root + Modifier.testTag(...) on interactive nodes.");
         }
@@ -261,10 +263,12 @@ public final class UiEngine {
         String fullCls = node.getClassName() != null ? node.getClassName().toString() : "";
         String cls = shortClass(fullCls);
 
-        if (fullCls.contains("ComposeView") || fullCls.contains("androidx.compose")) {
+        if (fullCls.contains("ComposeView") || fullCls.contains("androidx.compose")
+                || fullCls.contains("AndroidComposeView")) {
             stats[1]++;
         }
-        if (!rid.isEmpty()) {
+        String sRid = shortRid(rid);
+        if (!sRid.isEmpty() && !("content".equals(sRid) && "FrameLayout".equals(cls))) {
             stats[2]++;
         }
 
@@ -282,11 +286,19 @@ public final class UiEngine {
                 || (flags & (NODE_CLICKABLE | NODE_EDITABLE | NODE_SCROLLABLE | NODE_CHECKABLE)) != 0);
 
         if (meaningful) {
+            boolean isSystemContentRoot = "content".equals(sRid) && "FrameLayout".equals(cls);
+            if (!isSystemContentRoot) {
+                if ("View".equals(cls)) {
+                    stats[5]++;
+                } else if (isClassicXmlView(cls)) {
+                    stats[4]++;
+                }
+            }
             List<Object> row = new ArrayList<>(7);
             row.add(out.size());
             row.add(trunc(text, 140));
             row.add(trunc(desc, 140));
-            row.add(shortRid(rid));
+            row.add(sRid);
             row.add(cls);
             List<Object> b = new ArrayList<>(4);
             b.add(rect.left);
@@ -547,6 +559,28 @@ public final class UiEngine {
     private static String shortRid(String rid) {
         int i = rid.indexOf(":id/");
         return i >= 0 && i + 4 < rid.length() ? rid.substring(i + 4) : rid;
+    }
+
+    private static boolean isClassicXmlView(String cls) {
+        switch (cls) {
+            case "LinearLayout":
+            case "RelativeLayout":
+            case "ConstraintLayout":
+            case "RecyclerView":
+            case "CoordinatorLayout":
+            case "FrameLayout":
+            case "ImageView":
+            case "ImageButton":
+            case "ListView":
+            case "GridLayout":
+            case "Toolbar":
+            case "WebView":
+            case "CardView":
+            case "NestedScrollView":
+                return true;
+            default:
+                return false;
+        }
     }
 
     @SuppressWarnings("deprecation")
