@@ -9,11 +9,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.view.Surface;
 
-import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -88,6 +89,9 @@ public final class VideoStreamer {
     }
 
     public void runLoop() throws IOException {
+        if (Looper.myLooper() == null) {
+            Looper.prepare();
+        }
         HandlerThread monitorThread = new HandlerThread("droidagent-disp-mon");
         monitorThread.start();
         Handler monHandler = new Handler(monitorThread.getLooper());
@@ -110,8 +114,9 @@ public final class VideoStreamer {
             while (running.get()) {
                 try (LocalSocket client = server.accept()) {
                     client.setSendBufferSize(512 * 1024);
-                    DataOutputStream out = new DataOutputStream(new BufferedOutputStream(client.getOutputStream(), 131072));
-                    streamToClient(out);
+                    // Direct unbuffered OutputStream avoids 131KB double-buffering latency
+                    OutputStream rawOut = client.getOutputStream();
+                    streamToClient(new DataOutputStream(rawOut));
                 } catch (IOException e) {
                     if (running.get()) {
                         System.err.println("Video client disconnected: " + e.getMessage());
@@ -151,16 +156,18 @@ public final class VideoStreamer {
 
             MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
             fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_US);
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
             fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
+            fmt.setFloat("max-fps-to-encoder", (float) maxFps);
             if (Build.VERSION.SDK_INT >= 30) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
             }
-            // Prefer baseline/high profile for universal WebCodecs + OpenH264 compatibility
+            // Constrained Baseline guarantees 0 B-frames & universal OpenH264/WebCodecs decoding
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42);
 
@@ -209,7 +216,7 @@ public final class VideoStreamer {
         boolean eos = false;
 
         while (running.get() && !eos) {
-            int idx = codec.dequeueOutputBuffer(bi, 50_000);
+            int idx = codec.dequeueOutputBuffer(bi, -1);
             if (idx >= 0) {
                 try {
                     eos = (bi.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;

@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 
@@ -63,9 +63,12 @@ struct StreamCache {
     meta: VideoMeta,
 }
 
+type RepaintCb = Box<dyn Fn() + Send + Sync>;
+
 pub struct VideoHub {
     cache: Arc<Mutex<StreamCache>>,
     decoded: Arc<Mutex<Option<LatestDecoded>>>,
+    repaint_cb: Arc<Mutex<Option<RepaintCb>>>,
     ws_tx: broadcast::Sender<Bytes>,
     frame_notify: watch::Sender<u64>,
 }
@@ -94,12 +97,14 @@ impl VideoHub {
             },
         }));
         let decoded: Arc<Mutex<Option<LatestDecoded>>> = Arc::new(Mutex::new(None));
+        let repaint_cb: Arc<Mutex<Option<RepaintCb>>> = Arc::new(Mutex::new(None));
 
-        // Dedicated OpenH264 decode thread (never blocks 60 FPS WebSocket fanout!)
+        // Dedicated OpenH264 decode thread -> feeds native GPU mirror (zero browser!) + AI frames
         let (dec_tx, dec_rx) = std::sync::mpsc::channel::<(u8, Bytes)>();
         {
             let decoded_ref = decoded.clone();
             let cache_ref = cache.clone();
+            let repaint_ref = repaint_cb.clone();
             let notify = frame_notify.clone();
             std::thread::spawn(move || {
                 let mut decoder = match Decoder::new() {
@@ -118,9 +123,12 @@ impl VideoHub {
                         if w == 0 || h == 0 {
                             continue;
                         }
-                        // Compute fast 64x64 luma diff directly from Y plane
+                        let (y_stride, u_stride, v_stride) = yuv.strides();
                         let y_plane = yuv.y();
-                        let y_stride = yuv.strides().0;
+                        let u_plane = yuv.u();
+                        let v_plane = yuv.v();
+
+                        // Fast 64x64 luma diff straight from Y plane
                         let mut small = vec![0u8; DIFF_SIZE * DIFF_SIZE];
                         let mut diff_px = 0usize;
                         for dy in 0..DIFF_SIZE {
@@ -146,11 +154,6 @@ impl VideoHub {
                         prev_luma = Some(small);
                         frame_id += 1;
 
-                        // Zero RGB conversion during streaming! Store compact YUV420 planes
-                        // (reusing allocations) and only convert to RGB/JPEG when grab_jpeg() is called.
-                        let (y_stride, u_stride, v_stride) = yuv.strides();
-                        let u_plane = yuv.u();
-                        let v_plane = yuv.v();
                         let now = Instant::now();
                         {
                             let mut d = decoded_ref.lock().unwrap();
@@ -196,6 +199,9 @@ impl VideoHub {
                             c.meta.changed_ratio = ratio;
                         }
                         let _ = notify.send(frame_id);
+                        if let Some(ref cb) = *repaint_ref.lock().unwrap() {
+                            cb();
+                        }
                     }
                 }
             });
@@ -204,21 +210,23 @@ impl VideoHub {
         let hub = Arc::new(Self {
             cache: cache.clone(),
             decoded,
+            repaint_cb,
             ws_tx: ws_tx.clone(),
             frame_notify,
         });
 
-        // Async reader task for dual-socket H.264 stream
+        // Async reader task for dual-socket H.264 stream (256 KB BufReader = minimal syscalls)
         tokio::spawn(async move {
-            let mut stream = loop {
+            let tcp = loop {
                 match TcpStream::connect(("127.0.0.1", video_port)).await {
                     Ok(s) => {
                         let _ = s.set_nodelay(true);
                         break s;
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(40)).await,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(30)).await,
                 }
             };
+            let mut stream = BufReader::with_capacity(256 * 1024, tcp);
 
             let mut stat_start = Instant::now();
             let mut stat_frames: u32 = 0;
@@ -278,11 +286,13 @@ impl VideoHub {
                     let ws_bytes = ws_pkt.freeze();
                     let raw_bytes = Bytes::from(payload);
 
-                    // 1. ZERO-DELAY broadcast to 60 FPS GPU WebCodecs clients!
-                    let _ = ws_tx.send(ws_bytes.clone());
-
-                    // 2. Feed background OpenH264 decoder for sub-10ms AI frames
+                    // 1. Feed native OpenH264 decoder immediately
                     let _ = dec_tx.send((flags, raw_bytes.clone()));
+
+                    // 2. Broadcast to optional --web WebSocket clients
+                    if ws_tx.receiver_count() > 0 {
+                        let _ = ws_tx.send(ws_bytes.clone());
+                    }
 
                     // 3. Update SPS/PPS, latest GOP, 30s RAM ring buffer & telemetry
                     stat_frames += 1;
@@ -330,6 +340,10 @@ impl VideoHub {
         });
 
         hub
+    }
+
+    pub fn set_repaint_callback(&self, cb: RepaintCb) {
+        *self.repaint_cb.lock().unwrap() = Some(cb);
     }
 
     pub fn subscribe(&self) -> (Vec<Bytes>, broadcast::Receiver<Bytes>) {
@@ -381,7 +395,57 @@ impl VideoHub {
         (false, fid)
     }
 
-    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~6-10ms, zero device round-trip!).
+    /// Zero-allocation YUV420 (BT.601 limited range) -> RGBA8 conversion into caller's buffer.
+    /// Returns `Some((frame_id, width, height))` only if a newer frame than `last_fid` exists.
+    pub fn copy_latest_rgba(&self, last_fid: u64, dst: &mut Vec<u8>) -> Option<(u64, usize, usize)> {
+        let guard = self.decoded.lock().unwrap();
+        let d = guard.as_ref()?;
+        if d.frame_id == last_fid {
+            return None;
+        }
+        let w = d.width;
+        let h = d.height;
+        let needed = w * h * 4;
+        if dst.len() != needed {
+            dst.resize(needed, 255);
+        }
+
+        // Fast integer BT.601 limited-range YUV420 -> RGBA8 (~2 ms for 1080x2340 in --release)
+        let ys = d.y_stride;
+        let us = d.u_stride;
+        let vs = d.v_stride;
+        let y_buf = &d.y;
+        let u_buf = &d.u;
+        let v_buf = &d.v;
+
+        for row in 0..h {
+            let y_row = &y_buf[row * ys..row * ys + w];
+            let uv_row_idx = row >> 1;
+            let u_row = &u_buf[uv_row_idx * us..uv_row_idx * us + ((w + 1) >> 1)];
+            let v_row = &v_buf[uv_row_idx * vs..uv_row_idx * vs + ((w + 1) >> 1)];
+            let out_row = &mut dst[row * w * 4..(row + 1) * w * 4];
+
+            for col in 0..w {
+                let c = (y_row[col] as i32 - 16).max(0) * 298;
+                let cb = u_row[col >> 1] as i32 - 128;
+                let cr = v_row[col >> 1] as i32 - 128;
+
+                let r = ((c + 409 * cr + 128) >> 8).clamp(0, 255) as u8;
+                let g = ((c - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8;
+                let b = ((c + 516 * cb + 128) >> 8).clamp(0, 255) as u8;
+
+                let p = col * 4;
+                out_row[p] = r;
+                out_row[p + 1] = g;
+                out_row[p + 2] = b;
+                out_row[p + 3] = 255;
+            }
+        }
+
+        Some((d.frame_id, w, h))
+    }
+
+    /// Encode the latest live-decoded H.264 frame to JPEG in RAM (~8-12ms, zero device round-trip!).
     pub fn grab_jpeg(&self, quality: u8, max_size: u32) -> Result<(Vec<u8>, VideoMeta)> {
         let (w, h, ys, us, vs, y_buf, u_buf, v_buf, fid, ratio) = {
             let guard = self.decoded.lock().unwrap();
@@ -412,7 +476,6 @@ impl VideoHub {
             (w, h)
         };
 
-        // Direct YUV420 -> YCbCr (zero RGB math!) straight into jpeg-encoder!
         let mut ycbcr = vec![0u8; out_w * out_h * 3];
         for dy in 0..out_h {
             let sy = dy * h / out_h;
@@ -460,7 +523,6 @@ impl VideoHub {
             }
             out.extend_from_slice(&pkt.data);
         }
-        // Fallback: start from first keyframe in buffer if window had no keyframe
         if !started {
             for pkt in &c.ring {
                 if !started && pkt.is_key {
