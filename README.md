@@ -86,6 +86,14 @@ Add `droidagent` to your IDE's MCP config:
 }
 ```
 
+> **Package Guardrails (Transparent by Default):**
+> `DROIDAGENT_DENY_PACKAGES` is a blocklist — all other installed apps remain accessible unless you add an allowlist. To **strictly restrict the AI to only your own apps**, add these keys to `"env"` (or pass `"DROIDAGENT_POLICY": "/path/to/policy.toml"`):
+> ```jsonc
+> // Optional strict allowlist & rate limit inside "env":
+> "DROIDAGENT_ALLOW_PACKAGES": "com.yourcompany.*,com.example.myapp",
+> "DROIDAGENT_MAX_RPM": "60"
+> ```
+
 Then ask your AI assistant:
 > *"Use `android_diagnose` to inspect my app/game on the connected phone and tell me what bugs, jank, or UX issues we should fix."*
 
