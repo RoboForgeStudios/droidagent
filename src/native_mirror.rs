@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DRAWER_WIDTH: f32 = 348.0;
-const TITLEBAR_HEIGHT: f32 = 42.0; // Floating Xcode Simulator-style pill toolbar + gap
+const DRAWER_WIDTH: f32 = 356.0;
+const TITLEBAR_HEIGHT: f32 = 44.0; // Floating Xcode Simulator-style pill toolbar + gap
 
 // Pro Dark-Glass Palette (solid RGB hairlines — avoids premultiplied additive white glow!)
 const BG_PANEL: Color32 = Color32::from_rgb(11, 14, 20);
@@ -631,29 +631,34 @@ impl NativeMirrorApp {
         egui::SidePanel::right("studio_drawer")
             .exact_width(DRAWER_WIDTH)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(egui::Margin {
                         left: 6,
-                        right: 6,
-                        top: 2,
-                        bottom: 10,
+                        right: 10,
+                        top: 4,
+                        bottom: 12,
                     }),
             )
             .show(ctx, |ui| {
+                let card_w = (ui.available_width() - 2.0).max(200.0);
+                let card_h = (ui.available_height() - 2.0).max(200.0);
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(11, 14, 20, 248))
+                    .fill(Color32::from_rgb(12, 15, 22))
                     .corner_radius(CornerRadius::same(16))
                     .inner_margin(egui::Margin {
-                        left: 14,
-                        right: 14,
+                        left: 13,
+                        right: 13,
                         top: 12,
                         bottom: 12,
                     })
                     .stroke(Stroke::new(1.0_f32, BORDER_MED))
                     .show(ui, |ui| {
-                        ui.set_height(ui.available_height());
+                        ui.set_width((card_w - 26.0).max(160.0));
+                        ui.set_min_height((card_h - 24.0).max(160.0));
+                        ui.set_max_width((card_w - 26.0).max(160.0));
                 // ── 1. HEADER: Brand + App Package + Mode Badge + Decoder Badge ──
                 ui.horizontal(|ui| {
                     let dot_col = if paused { ACCENT_AMBER } else { ACCENT_EMERALD };
@@ -951,7 +956,7 @@ impl NativeMirrorApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let w = (ui.available_width() - 62.0).max(100.0);
+                            let w = (ui.available_width() - 72.0).max(96.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.text_input)
                                     .desired_width(w)
@@ -1562,6 +1567,7 @@ impl NativeMirrorApp {
 
         egui::TopBottomPanel::top("custom_titlebar")
             .exact_height(TITLEBAR_HEIGHT)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
@@ -2072,10 +2078,11 @@ impl eframe::App for NativeMirrorApp {
                 let aspect = dev_w / dev_h;
 
                 let (vid_rect, screen_radius) = if show_bezel {
-                    // Leave sleek breathing room for the titanium chassis & protruding side hardware buttons
-                    let pad_x = 14.0_f32;
-                    let pad_top = 4.0_f32;
-                    let pad_bot = 10.0_f32;
+                    // Always reserve strictly more than outer_pad (~13px) on ALL 4 sides so rounded
+                    // titanium top/bottom corners & right hardware buttons are NEVER clipped!
+                    let pad_x = 18.0_f32;
+                    let pad_top = 15.0_f32;
+                    let pad_bot = 16.0_f32;
                     let inner_w = (avail.width() - pad_x * 2.0).max(120.0);
                     let inner_h = (avail.height() - pad_top - pad_bot).max(200.0);
                     let (vw, vh) = if inner_w / inner_h > aspect {
