@@ -168,8 +168,8 @@ if [ -z "$PKG" ]; then
   PKG=$(dumpsys window displays 2>/dev/null | grep -m1 'mCurrentFocus=' | sed -E 's/.* ([a-zA-Z0-9_.]+)\/.*/\1/')
 fi
 echo "===FOCUS==="
-dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 2
 dumpsys window displays 2>/dev/null | grep -m1 'mCurrentFocus='
+dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity=|mResumedActivity:' | head -n 2
 echo "===ENV==="
 wm density 2>/dev/null | tail -n 1
 settings get secure ui_night_mode 2>/dev/null

@@ -124,7 +124,7 @@ struct GhostMark {
 pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Handle) -> Result<()> {
     let dev_w = rt.session.width.max(360) as f32;
     let dev_h = rt.session.height.max(640) as f32;
-    let init_h = 880.0_f32;
+    let init_h = 760.0_f32;
     let init_w = (init_h * (dev_w / dev_h)).round();
 
     let (iw, ih, irgba) = decode_png_rgba(PNG_APP_ICON);
@@ -698,7 +698,9 @@ impl NativeMirrorApp {
                     .unwrap_or_else(|| format!("{}×{} · sampling...", dev_w as u32, dev_h as u32));
 
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let lbl_w = (ui.available_width() - 56.0).max(80.0);
+                    ui.add_sized(
+                        [lbl_w, 20.0],
                         egui::Label::new(
                             egui::RichText::new(pkg_display)
                                 .size(11.0)
