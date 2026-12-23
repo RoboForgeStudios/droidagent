@@ -7,7 +7,8 @@ use anyhow::Result;
 use arboard::{Clipboard, ImageData};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, FontId, IconData, PaintCallback, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    ResizeDirection, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    ViewportCommand, WindowLevel,
 };
 use eframe::egui_glow;
 use serde_json::{json, Value};
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DRAWER_WIDTH: f32 = 344.0;
+const TITLEBAR_HEIGHT: f32 = 28.0;
 
 // Pro Dark-Glass Palette
 const BG_PANEL: Color32 = Color32::from_rgb(11, 14, 20);
@@ -76,6 +78,7 @@ fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>> {
 }
 
 struct DockIcons {
+    app: TextureHandle,
     pause: TextureHandle,
     play: TextureHandle,
     xray: TextureHandle,
@@ -90,6 +93,7 @@ struct DockIcons {
 impl DockIcons {
     fn load(ctx: &egui::Context) -> Self {
         Self {
+            app: load_icon_tex(ctx, "ic_app", PNG_APP_ICON),
             pause: load_icon_tex(ctx, "ic_pause", PNG_PAUSE),
             play: load_icon_tex(ctx, "ic_play", PNG_PLAY),
             xray: load_icon_tex(ctx, "ic_xray", PNG_XRAY),
@@ -125,7 +129,7 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
     let dev_w = rt.session.width.max(360) as f32;
     let dev_h = rt.session.height.max(640) as f32;
     let init_h = 760.0_f32;
-    let init_w = (init_h * (dev_w / dev_h)).round();
+    let init_w = ((init_h - TITLEBAR_HEIGHT) * (dev_w / dev_h)).round();
 
     let (iw, ih, irgba) = decode_png_rgba(PNG_APP_ICON);
     let app_icon = IconData {
@@ -134,11 +138,17 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
         height: ih as u32,
     };
 
-    let title = format!("droidagent · {}", rt.session.serial);
+    let dev_label = if !rt.session.model.is_empty() {
+        rt.session.model.clone()
+    } else {
+        "Android".into()
+    };
+    let title = format!("droidagent · {dev_label}");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_icon(Arc::new(app_icon))
+            .with_decorations(false)
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([260.0, 480.0])
             .with_resizable(true),
@@ -202,6 +212,7 @@ struct NativeMirrorApp {
 
     dragging: bool,
     fullscreen: bool,
+    always_on_top: bool,
     drawer_open: bool,
     studio_tab: StudioTab,
     xray_on: bool,
@@ -249,6 +260,7 @@ impl NativeMirrorApp {
             yuv_gl,
             dragging: false,
             fullscreen: false,
+            always_on_top: false,
             drawer_open: false,
             studio_tab: StudioTab::Vitals,
             xray_on: false,
@@ -1493,6 +1505,328 @@ impl NativeMirrorApp {
             self.highlighted_issue = Some(issue);
         }
     }
+
+    fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
+        self.always_on_top = !self.always_on_top;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        }));
+        self.show_toast(if self.always_on_top {
+            "Pinned: Always on Top"
+        } else {
+            "Unpinned window"
+        });
+    }
+
+    /// Ultra-slim 28px custom Linear/VS Code-style titlebar (replaces default OS window chrome).
+    fn render_custom_titlebar(
+        &mut self,
+        ctx: &egui::Context,
+        meta: &crate::video::VideoMeta,
+        paused: bool,
+    ) {
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let copied_now = self
+            .copied_until
+            .map(|u| Instant::now() < u)
+            .unwrap_or(false);
+
+        let mut do_pin = false;
+        let mut do_shot = false;
+        let mut do_studio = false;
+        let mut do_min = false;
+        let mut do_max = false;
+        let mut do_close = false;
+
+        egui::TopBottomPanel::top("custom_titlebar")
+            .exact_height(TITLEBAR_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 2,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                let narrow = bar_rect.width() < 340.0;
+
+                // Right-side reserved width for icons + window controls
+                let controls_w = 186.0_f32;
+                let drag_rect = Rect::from_min_max(
+                    bar_rect.min,
+                    Pos2::new((bar_rect.right() - controls_w).max(bar_rect.left() + 40.0), bar_rect.bottom()),
+                );
+                let drag_resp = ui.interact(
+                    drag_rect,
+                    ui.id().with("titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.double_clicked() {
+                    do_max = true;
+                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Left: crisp app logo + brand + live status dot & model (no private serial!)
+                    let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    ui.painter().image(
+                        self.icons.app.id(),
+                        icon_r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.label(
+                        egui::RichText::new("droidagent")
+                            .size(11.5)
+                            .strong()
+                            .color(TXT_PRIMARY),
+                    );
+
+                    let dot_col = if paused { ACCENT_AMBER } else { ACCENT_EMERALD };
+                    let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 2.8, dot_col);
+
+                    if !narrow {
+                        let dev_name = if !self.rt.session.model.is_empty() {
+                            format!("{} · {:.0} fps", self.rt.session.model, meta.fps)
+                        } else {
+                            format!("{:.0} fps", meta.fps)
+                        };
+                        ui.label(
+                            egui::RichText::new(dev_name)
+                                .size(10.5)
+                                .color(TXT_DIM)
+                                .monospace(),
+                        );
+                    }
+
+                    // Right: Close, Max, Min | Divider | Studio, Screenshot, Pin (drawn right-to-left)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+
+                        // Close button (crimson hover)
+                        let (cr, c_resp) = ui.allocate_exact_size(Vec2::new(34.0, TITLEBAR_HEIGHT - 2.0), Sense::click());
+                        let c_hov = c_resp.hovered();
+                        if c_hov {
+                            ui.painter().rect_filled(cr, CornerRadius::ZERO, Color32::from_rgb(225, 29, 72));
+                        }
+                        let c_col = if c_hov { Color32::WHITE } else { TXT_MUTED };
+                        let cc = cr.center();
+                        let s = 4.2_f32;
+                        ui.painter().line_segment(
+                            [Pos2::new(cc.x - s, cc.y - s), Pos2::new(cc.x + s, cc.y + s)],
+                            Stroke::new(1.25_f32, c_col),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(cc.x + s, cc.y - s), Pos2::new(cc.x - s, cc.y + s)],
+                            Stroke::new(1.25_f32, c_col),
+                        );
+                        if c_resp.on_hover_text("Close").clicked() {
+                            do_close = true;
+                        }
+
+                        // Maximize / Restore button
+                        let (mr, m_resp) = ui.allocate_exact_size(Vec2::new(32.0, TITLEBAR_HEIGHT - 2.0), Sense::click());
+                        let m_hov = m_resp.hovered();
+                        if m_hov {
+                            ui.painter().rect_filled(mr, CornerRadius::ZERO, BG_SURFACE);
+                        }
+                        let m_col = if m_hov { TXT_PRIMARY } else { TXT_MUTED };
+                        let mc = mr.center();
+                        let sq = Rect::from_center_size(mc, Vec2::splat(8.5));
+                        ui.painter().rect_stroke(sq, CornerRadius::same(1), Stroke::new(1.15_f32, m_col), StrokeKind::Inside);
+                        if m_resp.on_hover_text(if is_max { "Restore" } else { "Maximize" }).clicked() {
+                            do_max = true;
+                        }
+
+                        // Minimize button
+                        let (nr, n_resp) = ui.allocate_exact_size(Vec2::new(32.0, TITLEBAR_HEIGHT - 2.0), Sense::click());
+                        let n_hov = n_resp.hovered();
+                        if n_hov {
+                            ui.painter().rect_filled(nr, CornerRadius::ZERO, BG_SURFACE);
+                        }
+                        let n_col = if n_hov { TXT_PRIMARY } else { TXT_MUTED };
+                        let nc = nr.center();
+                        ui.painter().line_segment(
+                            [Pos2::new(nc.x - 4.5, nc.y + 0.5), Pos2::new(nc.x + 4.5, nc.y + 0.5)],
+                            Stroke::new(1.2_f32, n_col),
+                        );
+                        if n_resp.on_hover_text("Minimize").clicked() {
+                            do_min = true;
+                        }
+
+                        // Subtle vertical divider
+                        let (div_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [Pos2::new(div_r.center().x, div_r.top()), Pos2::new(div_r.center().x, div_r.bottom())],
+                            Stroke::new(1.0_f32, BORDER_SUBTLE),
+                        );
+
+                        // Studio toggle button
+                        let (sr, s_resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                        if self.drawer_open {
+                            ui.painter().rect_filled(sr, CornerRadius::same(5), Color32::from_rgba_unmultiplied(34, 211, 238, 36));
+                        } else if s_resp.hovered() {
+                            ui.painter().rect_filled(sr, CornerRadius::same(5), BG_SURFACE);
+                        }
+                        ui.painter().image(
+                            self.icons.studio.id(),
+                            Rect::from_center_size(sr.center(), Vec2::splat(14.5)),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            if self.drawer_open { ACCENT_CYAN } else if s_resp.hovered() { TXT_PRIMARY } else { TXT_MUTED },
+                        );
+                        if s_resp.on_hover_text("Toggle AI Studio (Tab)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            do_studio = true;
+                        }
+
+                        // 1-Click Screenshot button
+                        let (shr, sh_resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                        if copied_now {
+                            ui.painter().rect_filled(shr, CornerRadius::same(5), Color32::from_rgba_unmultiplied(52, 211, 153, 38));
+                        } else if sh_resp.hovered() {
+                            ui.painter().rect_filled(shr, CornerRadius::same(5), BG_SURFACE);
+                        }
+                        ui.painter().image(
+                            if copied_now { self.icons.check.id() } else { self.icons.camera.id() },
+                            Rect::from_center_size(shr.center(), Vec2::splat(14.5)),
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            if copied_now { ACCENT_EMERALD } else if sh_resp.hovered() { TXT_PRIMARY } else { TXT_MUTED },
+                        );
+                        if sh_resp.on_hover_text("Copy Screenshot to Clipboard (Ctrl+S)").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            do_shot = true;
+                        }
+
+                        // Always-on-Top Pin button (custom crisp vector pushpin!)
+                        let (pr, p_resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                        if self.always_on_top {
+                            ui.painter().rect_filled(pr, CornerRadius::same(5), Color32::from_rgba_unmultiplied(34, 211, 238, 36));
+                        } else if p_resp.hovered() {
+                            ui.painter().rect_filled(pr, CornerRadius::same(5), BG_SURFACE);
+                        }
+                        let p_col = if self.always_on_top {
+                            ACCENT_CYAN
+                        } else if p_resp.hovered() {
+                            TXT_PRIMARY
+                        } else {
+                            TXT_MUTED
+                        };
+                        let pc = pr.center();
+                        // Vector pushpin glyph: cap + body + needle
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x - 3.5, pc.y - 4.5), Pos2::new(pc.x + 3.5, pc.y - 4.5)],
+                            Stroke::new(1.3_f32, p_col),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x - 2.3, pc.y - 4.5), Pos2::new(pc.x - 3.8, pc.y + 0.8)],
+                            Stroke::new(1.2_f32, p_col),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x + 2.3, pc.y - 4.5), Pos2::new(pc.x + 3.8, pc.y + 0.8)],
+                            Stroke::new(1.2_f32, p_col),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x - 4.5, pc.y + 0.8), Pos2::new(pc.x + 4.5, pc.y + 0.8)],
+                            Stroke::new(1.3_f32, p_col),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(pc.x, pc.y + 0.8), Pos2::new(pc.x, pc.y + 5.2)],
+                            Stroke::new(1.3_f32, p_col),
+                        );
+                        if p_resp
+                            .on_hover_text(if self.always_on_top {
+                                "Unpin Always on Top (Alt+T)"
+                            } else {
+                                "Pin Always on Top (Alt+T)"
+                            })
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_pin = true;
+                        }
+                    });
+                });
+            });
+
+        if do_pin {
+            self.toggle_always_on_top(ctx);
+        }
+        if do_shot {
+            self.copy_screenshot_to_clipboard();
+        }
+        if do_studio {
+            self.toggle_drawer(ctx);
+        }
+        if do_min {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        if do_max {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
+        }
+        if do_close {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// 8-direction invisible edge/corner resize handles + subtle 1px border for frameless mode.
+    fn handle_frameless_resize(&self, ctx: &egui::Context) {
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let screen = ctx.screen_rect();
+
+        // Subtle crisp 1px outer border around frameless window
+        if !self.fullscreen && !is_max {
+            let fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("frameless_border"),
+            ));
+            fg.rect_stroke(
+                screen,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                StrokeKind::Inside,
+            );
+        }
+
+        if self.fullscreen || is_max || self.dragging {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let edge = 5.0_f32;
+        let left = pos.x <= screen.left() + edge;
+        let right = pos.x >= screen.right() - edge;
+        let top = pos.y <= screen.top() + edge;
+        let bottom = pos.y >= screen.bottom() - edge;
+
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (_, true, true, _) => Some((ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, _, _, true) => Some((ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (_, true, _, true) => Some((ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, _, _, _) => Some((ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (_, true, _, _) => Some((ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (_, _, true, _) => Some((ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (_, _, _, true) => Some((ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
 }
 
 impl eframe::App for NativeMirrorApp {
@@ -1526,6 +1860,7 @@ impl eframe::App for NativeMirrorApp {
             let mut toggle_xray = false;
             let mut toggle_grid = false;
             let mut toggle_pause = false;
+            let mut toggle_pin = false;
             let mut paste_clip = false;
 
             ctx.input(|i| {
@@ -1561,6 +1896,8 @@ impl eframe::App for NativeMirrorApp {
                                 toggle_grid = true;
                             } else if modifiers.alt && *key == egui::Key::P {
                                 toggle_pause = true;
+                            } else if modifiers.alt && *key == egui::Key::T {
+                                toggle_pin = true;
                             }
                         }
                         egui::Event::Text(txt) => {
@@ -1611,6 +1948,14 @@ impl eframe::App for NativeMirrorApp {
                     self.rt.pause("manual");
                 }
             }
+            if toggle_pin {
+                self.toggle_always_on_top(ctx);
+            }
+        }
+
+        // Custom sleek 28px Titlebar (hidden in F11 fullscreen)
+        if !self.fullscreen {
+            self.render_custom_titlebar(ctx, &meta, paused);
         }
 
         // Pro Studio Drawer
@@ -1791,7 +2136,13 @@ impl eframe::App for NativeMirrorApp {
 
                     if prim_down {
                         if let Some(p) = pointer_pos {
-                            if vid_rect.contains(p) {
+                            let scr = ctx.screen_rect();
+                            let on_resize_edge = !self.fullscreen
+                                && (p.x <= scr.left() + 5.0
+                                    || p.x >= scr.right() - 5.0
+                                    || p.y <= scr.top() + 5.0
+                                    || p.y >= scr.bottom() - 5.0);
+                            if vid_rect.contains(p) && !on_resize_edge {
                                 if alt_down && self.xray_on {
                                     if let Some(ref n) = self.hovered_node {
                                         self.pinned_node = Some(n.clone());
@@ -2198,6 +2549,8 @@ impl eframe::App for NativeMirrorApp {
                     }
                 }
             });
+
+        self.handle_frameless_resize(ctx);
     }
 }
 

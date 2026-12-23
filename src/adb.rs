@@ -129,6 +129,7 @@ pub fn pick_free_port() -> Result<u16> {
 pub struct ServerSession {
     pub adb: PathBuf,
     pub serial: String,
+    pub model: String,
     pub video_port: u16,
     pub ctrl_port: u16,
     pub display_id: u32,
@@ -146,15 +147,21 @@ impl ServerSession {
         max_fps: u32,
     ) -> Result<Self> {
         let adb = find_adb()?;
-        let serial = match requested_serial {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => {
-                let devs = list_devices(&adb)?;
-                devs.into_iter()
-                    .find(|d| d.state == "device")
-                    .map(|d| d.serial)
-                    .ok_or_else(|| anyhow!("No authorized Android device or emulator found."))?
+        let devs = list_devices(&adb)?;
+        let (serial, model) = match requested_serial {
+            Some(s) if !s.is_empty() => {
+                let m = devs
+                    .iter()
+                    .find(|d| d.serial == s)
+                    .map(|d| d.model.replace('_', "-"))
+                    .unwrap_or_default();
+                (s.to_string(), m)
             }
+            _ => devs
+                .into_iter()
+                .find(|d| d.state == "device")
+                .map(|d| (d.serial, d.model.replace('_', "-")))
+                .ok_or_else(|| anyhow!("No authorized Android device or emulator found."))?,
         };
 
         // Clean up any orphaned previous droidagent server so UiAutomation slot is free
@@ -290,6 +297,7 @@ impl ServerSession {
         Ok(Self {
             adb,
             serial,
+            model,
             video_port,
             ctrl_port,
             display_id,
