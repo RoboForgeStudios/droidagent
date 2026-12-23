@@ -30,28 +30,41 @@ uniform sampler2D u_tex_y;
 uniform sampler2D u_tex_u;
 uniform sampler2D u_tex_v;
 uniform int u_mode; // 0 = I420, 1 = NV12, 2 = RGBA zero-copy VRAM
+uniform vec2 u_size;
+uniform float u_radius;
 void main() {
+    vec3 rgb;
     if (u_mode == 2) {
-        frag_color = vec4(texture(u_tex_y, v_uv).rgb, 1.0);
-        return;
-    }
-    float y = max(texture(u_tex_y, v_uv).r - 0.0627451, 0.0) * 1.16438356;
-    float u;
-    float v;
-    if (u_mode == 1) {
-        vec2 uv = texture(u_tex_u, v_uv).rg;
-        u = uv.r - 0.5019608;
-        v = uv.g - 0.5019608;
+        rgb = texture(u_tex_y, v_uv).rgb;
     } else {
-        u = texture(u_tex_u, v_uv).r - 0.5019608;
-        v = texture(u_tex_v, v_uv).r - 0.5019608;
+        float y = max(texture(u_tex_y, v_uv).r - 0.0627451, 0.0) * 1.16438356;
+        float u;
+        float v;
+        if (u_mode == 1) {
+            vec2 uv = texture(u_tex_u, v_uv).rg;
+            u = uv.r - 0.5019608;
+            v = uv.g - 0.5019608;
+        } else {
+            u = texture(u_tex_u, v_uv).r - 0.5019608;
+            v = texture(u_tex_v, v_uv).r - 0.5019608;
+        }
+        rgb = clamp(vec3(
+            y + 1.5960268 * v,
+            y - 0.3917623 * u - 0.8129676 * v,
+            y + 2.0172321 * u
+        ), 0.0, 1.0);
     }
-    vec3 rgb = vec3(
-        y + 1.5960268 * v,
-        y - 0.3917623 * u - 0.8129676 * v,
-        y + 2.0172321 * u
-    );
-    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    if (u_radius > 0.5 && u_size.x > 1.0 && u_size.y > 1.0) {
+        vec2 p = (v_uv - 0.5) * u_size;
+        vec2 b = 0.5 * u_size - vec2(u_radius);
+        vec2 q = abs(p) - b;
+        float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;
+        float alpha = 1.0 - smoothstep(-0.75, 0.75, dist);
+        if (alpha <= 0.005) discard;
+        frag_color = vec4(rgb, alpha);
+    } else {
+        frag_color = vec4(rgb, 1.0);
+    }
 }
 "#;
 
@@ -201,6 +214,8 @@ pub struct YuvGlRenderer {
     loc_u: Option<glow::UniformLocation>,
     loc_v: Option<glow::UniformLocation>,
     loc_mode: Option<glow::UniformLocation>,
+    loc_size: Option<glow::UniformLocation>,
+    loc_radius: Option<glow::UniformLocation>,
     alloc_w: usize,
     alloc_h: usize,
     alloc_layout: Option<PixelLayout>,
@@ -223,6 +238,8 @@ impl YuvGlRenderer {
             let loc_u = gl.get_uniform_location(program, "u_tex_u");
             let loc_v = gl.get_uniform_location(program, "u_tex_v");
             let loc_mode = gl.get_uniform_location(program, "u_mode");
+            let loc_size = gl.get_uniform_location(program, "u_size");
+            let loc_radius = gl.get_uniform_location(program, "u_radius");
             Self {
                 program,
                 vao,
@@ -237,6 +254,8 @@ impl YuvGlRenderer {
                 loc_u,
                 loc_v,
                 loc_mode,
+                loc_size,
+                loc_radius,
                 alloc_w: 0,
                 alloc_h: 0,
                 alloc_layout: None,
@@ -246,7 +265,15 @@ impl YuvGlRenderer {
     }
 
     /// Zero-copy VRAM draw on Windows (WGL_NV_DX_interop2) or direct GPU NV12/I420 shader draw.
-    pub fn paint(&mut self, gl: &glow::Context, video: &Arc<VideoHub>) {
+    /// `corner_radius` > 0 applies crisp anti-aliased SDF OLED rounded corners directly in the shader.
+    pub fn paint(
+        &mut self,
+        gl: &glow::Context,
+        video: &Arc<VideoHub>,
+        rect_w: f32,
+        rect_h: f32,
+        corner_radius: f32,
+    ) {
         // Tier 1 (Windows): 100% Zero-Copy VRAM D3D11 -> OpenGL via WGL_NV_DX_interop2!
         #[cfg(windows)]
         if let Some(share_arc) = video.gpu_share() {
@@ -265,11 +292,22 @@ impl YuvGlRenderer {
                         ) && interop.lock()
                         {
                             unsafe {
-                                gl.disable(glow::BLEND);
+                                if corner_radius > 0.5 {
+                                    gl.enable(glow::BLEND);
+                                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                                } else {
+                                    gl.disable(glow::BLEND);
+                                }
                                 gl.use_program(Some(self.program));
                                 gl.bind_vertex_array(Some(self.vao));
                                 if let Some(ref loc) = self.loc_mode {
                                     gl.uniform_1_i32(Some(loc), 2);
+                                }
+                                if let Some(ref loc) = self.loc_size {
+                                    gl.uniform_2_f32(Some(loc), rect_w, rect_h);
+                                }
+                                if let Some(ref loc) = self.loc_radius {
+                                    gl.uniform_1_f32(Some(loc), corner_radius);
                                 }
                                 gl.active_texture(glow::TEXTURE0);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_interop));
@@ -361,12 +399,23 @@ impl YuvGlRenderer {
         }
 
         unsafe {
-            gl.disable(glow::BLEND);
+            if corner_radius > 0.5 {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            } else {
+                gl.disable(glow::BLEND);
+            }
             gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
 
             if let Some(ref loc) = self.loc_mode {
                 gl.uniform_1_i32(Some(loc), if layout == PixelLayout::Nv12 { 1 } else { 0 });
+            }
+            if let Some(ref loc) = self.loc_size {
+                gl.uniform_2_f32(Some(loc), rect_w, rect_h);
+            }
+            if let Some(ref loc) = self.loc_radius {
+                gl.uniform_1_f32(Some(loc), corner_radius);
             }
 
             gl.active_texture(glow::TEXTURE0);

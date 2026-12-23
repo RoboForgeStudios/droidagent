@@ -21,13 +21,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DRAWER_WIDTH: f32 = 344.0;
 const TITLEBAR_HEIGHT: f32 = 28.0;
 
-// Pro Dark-Glass Palette
+// Pro Dark-Glass Palette (solid RGB hairlines — avoids premultiplied additive white glow!)
 const BG_PANEL: Color32 = Color32::from_rgb(11, 14, 20);
-const BG_CARD: Color32 = Color32::from_rgb(18, 22, 31);
+const BG_STAGE: Color32 = Color32::from_rgb(7, 9, 14);
+const BG_CARD: Color32 = Color32::from_rgb(17, 21, 30);
 const BG_SURFACE: Color32 = Color32::from_rgb(24, 30, 42);
 const BG_INPUT: Color32 = Color32::from_rgb(13, 17, 24);
-const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 18);
-const BORDER_MED: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 32);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 39, 53);
+const BORDER_MED: Color32 = Color32::from_rgb(52, 65, 86);
 const TXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 248);
 const TXT_MUTED: Color32 = Color32::from_rgb(142, 155, 176);
 const TXT_DIM: Color32 = Color32::from_rgb(96, 108, 128);
@@ -213,6 +214,7 @@ struct NativeMirrorApp {
     dragging: bool,
     fullscreen: bool,
     always_on_top: bool,
+    phone_frame: bool,
     drawer_open: bool,
     studio_tab: StudioTab,
     xray_on: bool,
@@ -261,6 +263,7 @@ impl NativeMirrorApp {
             dragging: false,
             fullscreen: false,
             always_on_top: false,
+            phone_frame: true,
             drawer_open: false,
             studio_tab: StudioTab::Vitals,
             xray_on: false,
@@ -887,9 +890,10 @@ impl NativeMirrorApp {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            let bw = (ui.available_width() - 20.0) / 5.0;
+                            let bw = ((ui.available_width() - 20.0) / 5.0).max(36.0);
                             if sleek_pill_btn(ui, "Back", bw, 24.0, BG_SURFACE, BORDER_SUBTLE, TXT_PRIMARY).clicked() {
                                 self.send_key(json!("back"));
                             }
@@ -936,7 +940,7 @@ impl NativeMirrorApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let w = (ui.available_width() - 56.0).max(110.0);
+                            let w = (ui.available_width() - 62.0).max(100.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.text_input)
                                     .desired_width(w)
@@ -947,7 +951,7 @@ impl NativeMirrorApp {
                             if (sleek_pill_btn(
                                 ui,
                                 "Send",
-                                50.0,
+                                48.0,
                                 26.0,
                                 Color32::from_rgba_unmultiplied(34, 211, 238, 30),
                                 Color32::from_rgba_unmultiplied(34, 211, 238, 90),
@@ -1533,6 +1537,7 @@ impl NativeMirrorApp {
             .map(|u| Instant::now() < u)
             .unwrap_or(false);
 
+        let mut do_frame = false;
         let mut do_pin = false;
         let mut do_shot = false;
         let mut do_studio = false;
@@ -1558,7 +1563,7 @@ impl NativeMirrorApp {
                 let narrow = bar_rect.width() < 340.0;
 
                 // Right-side reserved width for icons + window controls
-                let controls_w = 186.0_f32;
+                let controls_w = 214.0_f32;
                 let drag_rect = Rect::from_min_max(
                     bar_rect.min,
                     Pos2::new((bar_rect.right() - controls_w).max(bar_rect.left() + 40.0), bar_rect.bottom()),
@@ -1753,10 +1758,47 @@ impl NativeMirrorApp {
                         {
                             do_pin = true;
                         }
+
+                        // Phone Bezel Silhouette toggle (Samsung Galaxy S23 Titanium frame!)
+                        let (fr, f_resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+                        if self.phone_frame {
+                            ui.painter().rect_filled(fr, CornerRadius::same(5), Color32::from_rgba_unmultiplied(34, 211, 238, 30));
+                        } else if f_resp.hovered() {
+                            ui.painter().rect_filled(fr, CornerRadius::same(5), BG_SURFACE);
+                        }
+                        let f_col = if self.phone_frame {
+                            ACCENT_CYAN
+                        } else if f_resp.hovered() {
+                            TXT_PRIMARY
+                        } else {
+                            TXT_MUTED
+                        };
+                        let ph_rect = Rect::from_center_size(fr.center(), Vec2::new(9.0, 14.5));
+                        ui.painter().rect_stroke(ph_rect, CornerRadius::same(2), Stroke::new(1.25_f32, f_col), StrokeKind::Inside);
+                        ui.painter().circle_filled(Pos2::new(ph_rect.center().x, ph_rect.top() + 2.6), 0.9, f_col);
+                        if f_resp
+                            .on_hover_text(if self.phone_frame {
+                                "Switch to Full-Bleed Edge-to-Edge (Alt+B)"
+                            } else {
+                                "Show Samsung Galaxy Phone Frame (Alt+B)"
+                            })
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            do_frame = true;
+                        }
                     });
                 });
             });
 
+        if do_frame {
+            self.phone_frame = !self.phone_frame;
+            self.show_toast(if self.phone_frame {
+                "Galaxy Phone Frame: ON"
+            } else {
+                "Full-Bleed Edge-to-Edge"
+            });
+        }
         if do_pin {
             self.toggle_always_on_top(ctx);
         }
@@ -1791,7 +1833,7 @@ impl NativeMirrorApp {
             fg.rect_stroke(
                 screen,
                 CornerRadius::ZERO,
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                Stroke::new(1.0_f32, Color32::from_rgb(36, 45, 62)),
                 StrokeKind::Inside,
             );
         }
@@ -1861,6 +1903,7 @@ impl eframe::App for NativeMirrorApp {
             let mut toggle_grid = false;
             let mut toggle_pause = false;
             let mut toggle_pin = false;
+            let mut toggle_frame = false;
             let mut paste_clip = false;
 
             ctx.input(|i| {
@@ -1898,6 +1941,8 @@ impl eframe::App for NativeMirrorApp {
                                 toggle_pause = true;
                             } else if modifiers.alt && *key == egui::Key::T {
                                 toggle_pin = true;
+                            } else if modifiers.alt && *key == egui::Key::B {
+                                toggle_frame = true;
                             }
                         }
                         egui::Event::Text(txt) => {
@@ -1951,6 +1996,14 @@ impl eframe::App for NativeMirrorApp {
             if toggle_pin {
                 self.toggle_always_on_top(ctx);
             }
+            if toggle_frame {
+                self.phone_frame = !self.phone_frame;
+                self.show_toast(if self.phone_frame {
+                    "Galaxy Phone Frame: ON"
+                } else {
+                    "Full-Bleed Edge-to-Edge"
+                });
+            }
         }
 
         // Custom sleek 28px Titlebar (hidden in F11 fullscreen)
@@ -1963,24 +2016,136 @@ impl eframe::App for NativeMirrorApp {
             self.render_studio_drawer(ctx, &meta, dev_w, dev_h, paused);
         }
 
-        // 100% Full-bleed edge-to-edge phone stage
+        // Phone Stage: either Samsung Galaxy Titanium Silhouette OR 100% Full-Bleed edge-to-edge
+        let show_bezel = self.phone_frame && !self.fullscreen;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(if show_bezel { BG_STAGE } else { Color32::BLACK })
+                    .inner_margin(0.0),
+            )
             .show(ctx, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 let aspect = dev_w / dev_h;
-                let (vid_w, vid_h) = if avail.width() / avail.height() > aspect {
-                    (avail.height() * aspect, avail.height())
+
+                let (vid_rect, screen_radius) = if show_bezel {
+                    // Leave room for sleek Samsung Titanium bezel + clickable side buttons
+                    let pad_x = 18.0_f32;
+                    let pad_y = 14.0_f32;
+                    let inner_w = (avail.width() - pad_x * 2.0).max(120.0);
+                    let inner_h = (avail.height() - pad_y * 2.0).max(200.0);
+                    let (vw, vh) = if inner_w / inner_h > aspect {
+                        (inner_h * aspect, inner_h)
+                    } else {
+                        (inner_w, inner_w / aspect)
+                    };
+                    let vr = Rect::from_center_size(avail.center(), Vec2::new(vw, vh));
+                    let scr_r = (vw * 0.088).clamp(14.0, 34.0);
+
+                    // Draw Samsung Galaxy S23/S24 Titanium Graphite Chassis behind the OLED screen
+                    let bezel = (vw * 0.024).clamp(6.0, 10.5);
+                    let outer_pad = bezel + 3.2;
+                    let body_rect = vr.expand(bezel);
+                    let chassis_rect = vr.expand(outer_pad);
+                    let body_r = scr_r + bezel * 0.72;
+                    let chassis_r = scr_r + outer_pad * 0.78;
+
+                    // Soft dark drop shadow behind chassis
+                    ui.painter().rect_filled(
+                        chassis_rect.expand(4.0).translate(Vec2::new(0.0, 4.0)),
+                        CornerRadius::same((chassis_r + 3.0).round() as u8),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 125),
+                    );
+                    // Metallic Titanium Graphite outer rail
+                    ui.painter().rect_filled(
+                        chassis_rect,
+                        CornerRadius::same(chassis_r.round() as u8),
+                        Color32::from_rgb(36, 42, 54),
+                    );
+                    // Crisp specular metallic rim highlight
+                    ui.painter().rect_stroke(
+                        chassis_rect,
+                        CornerRadius::same(chassis_r.round() as u8),
+                        Stroke::new(1.2_f32, Color32::from_rgb(74, 85, 106)),
+                        StrokeKind::Inside,
+                    );
+                    // Deep obsidian front glass bezel
+                    ui.painter().rect_filled(
+                        body_rect,
+                        CornerRadius::same(body_r.round() as u8),
+                        Color32::from_rgb(6, 7, 10),
+                    );
+                    // Subtle glass reflection edge around bezel
+                    ui.painter().rect_stroke(
+                        body_rect,
+                        CornerRadius::same(body_r.round() as u8),
+                        Stroke::new(1.0_f32, Color32::from_rgb(26, 31, 42)),
+                        StrokeKind::Inside,
+                    );
+                    // Micro earpiece speaker slit centered in top bezel
+                    let spk_w = (vw * 0.16).clamp(32.0, 68.0);
+                    let spk_y = body_rect.top() + (bezel * 0.44);
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(Pos2::new(vr.center().x, spk_y), Vec2::new(spk_w, 2.2)),
+                        CornerRadius::same(2),
+                        Color32::from_rgb(28, 33, 44),
+                    );
+
+                    // Clickable Samsung Right-Side Hardware Buttons (Volume Up, Volume Down, Power)!
+                    let btn_x = chassis_rect.right();
+                    let btn_w = 4.0_f32;
+                    let vol_up_r = Rect::from_min_size(
+                        Pos2::new(btn_x - 0.5, chassis_rect.top() + chassis_rect.height() * 0.21),
+                        Vec2::new(btn_w, (chassis_rect.height() * 0.068).clamp(24.0, 50.0)),
+                    );
+                    let vol_dn_r = Rect::from_min_size(
+                        Pos2::new(btn_x - 0.5, vol_up_r.bottom() + 2.0),
+                        Vec2::new(btn_w, vol_up_r.height()),
+                    );
+                    let pwr_r = Rect::from_min_size(
+                        Pos2::new(btn_x - 0.5, vol_dn_r.bottom() + (chassis_rect.height() * 0.038).clamp(14.0, 30.0)),
+                        Vec2::new(btn_w, (chassis_rect.height() * 0.072).clamp(26.0, 54.0)),
+                    );
+
+                    let hw_btn = |ui: &mut egui::Ui, r: Rect, id_s: &str, tip: &str| -> bool {
+                        let resp = ui
+                            .interact(r.expand(3.0), ui.id().with(id_s), Sense::click())
+                            .on_hover_text(tip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let col = if resp.hovered() {
+                            ACCENT_CYAN
+                        } else {
+                            Color32::from_rgb(66, 76, 96)
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(2), col);
+                        resp.clicked()
+                    };
+                    if hw_btn(ui, vol_up_r, "hw_vol_up", "Volume Up") {
+                        self.send_key(json!("volume_up"));
+                    }
+                    if hw_btn(ui, vol_dn_r, "hw_vol_dn", "Volume Down") {
+                        self.send_key(json!("volume_down"));
+                    }
+                    if hw_btn(ui, pwr_r, "hw_pwr", "Power Button") {
+                        self.send_key(json!("power"));
+                    }
+
+                    (vr, scr_r)
                 } else {
-                    (avail.width(), avail.width() / aspect)
+                    let (vw, vh) = if avail.width() / avail.height() > aspect {
+                        (avail.height() * aspect, avail.height())
+                    } else {
+                        (avail.width(), avail.width() / aspect)
+                    };
+                    (Rect::from_center_size(avail.center(), Vec2::new(vw, vh)), 0.0_f32)
                 };
-                let vid_rect = Rect::from_center_size(avail.center(), Vec2::new(vid_w, vid_h));
 
                 if meta.frame_id > 0 {
                     let yuv_gl = self.yuv_gl.clone();
                     let video = self.rt.video.clone();
+                    let (rw, rh, rad) = (vid_rect.width(), vid_rect.height(), screen_radius);
                     let cb = egui_glow::CallbackFn::new(move |_info, painter| {
-                        yuv_gl.lock().unwrap().paint(painter.gl(), &video);
+                        yuv_gl.lock().unwrap().paint(painter.gl(), &video, rw, rh, rad);
                     });
                     ui.painter().add(PaintCallback {
                         rect: vid_rect,
@@ -1993,6 +2158,22 @@ impl eframe::App for NativeMirrorApp {
                         "Connecting to Android H.264 stream...",
                         FontId::proportional(14.0),
                         Color32::from_gray(160),
+                    );
+                }
+
+                // Authentic Samsung Infinity-O Punch-Hole Front Camera (subtle glass lens + glint!)
+                if show_bezel {
+                    let cam_r = (vid_rect.width() * 0.0155).clamp(4.0, 6.8);
+                    let cam_c = Pos2::new(
+                        vid_rect.center().x,
+                        vid_rect.top() + (vid_rect.height() * 0.018).clamp(9.0, 15.0),
+                    );
+                    ui.painter().circle_filled(cam_c, cam_r + 1.0, Color32::from_rgb(8, 10, 14));
+                    ui.painter().circle_filled(cam_c, cam_r * 0.62, Color32::from_rgb(16, 24, 38));
+                    ui.painter().circle_filled(
+                        Pos2::new(cam_c.x - cam_r * 0.22, cam_c.y - cam_r * 0.22),
+                        (cam_r * 0.22).max(1.0),
+                        Color32::from_rgba_unmultiplied(125, 211, 252, 130),
                     );
                 }
 

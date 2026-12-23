@@ -60,6 +60,8 @@ droidagent bench
 * **`Ctrl+V`:** paste clipboard text directly into the phone
 * **`Alt+X`:** toggle UI X-Ray (`Alt+Click` copies MCP selector)
 * **`Alt+G`:** toggle Game Coordinate Grid (`A1..D8` pixel overlay)
+* **`Alt+B`:** toggle Samsung Galaxy Titanium phone frame vs 100% edge-to-edge
+* **`Alt+T`:** pin window Always on Top
 * **`Alt+P`:** Pause / Resume AI Agent (Human Takeover)
 * **`F11` / `Alt+Enter`:** native Fullscreen (`Esc` exits)
 * **`Tab`:** toggle collapsible AI Studio Drawer (window auto-widens so phone never shrinks)
