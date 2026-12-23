@@ -333,10 +333,10 @@ impl MfD3d11Decoder {
                 return false;
             };
 
-            let Some(ref rgba_tex) = share.rgba_tex else {
+            let Some(ref vp_tex) = share.vp_tex else {
                 return false;
             };
-            let Ok(dst_res) = rgba_tex.cast::<ID3D11Resource>() else {
+            let Ok(dst_res) = vp_tex.cast::<ID3D11Resource>() else {
                 return false;
             };
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -422,7 +422,11 @@ impl MfD3d11Decoder {
             return false;
         }
 
-        // Flush D3D11 command queue so VRAM texture is ready immediately for OpenGL WGL_NV_DX_interop2!
+        // Blit inside VRAM from Video Engine target (`vp_tex`) to 3D interop target (`rgba_tex`)
+        // so NVIDIA/AMD/Intel WGL_NV_DX_interop2 always sees every new frame immediately!
+        if let (Some(ref src_vp), Some(ref dst_gl)) = (&share.vp_tex, &share.rgba_tex) {
+            self.d3d_ctx.CopyResource(dst_gl, src_vp);
+        }
         self.d3d_ctx.Flush();
         share.frame_id = share.frame_id.wrapping_add(1).max(1);
         drop(share);

@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SA
 pub struct GpuSharedFrame {
     pub d3d_device: ID3D11Device,
     pub d3d_ctx: ID3D11DeviceContext,
+    /// VideoProcessor render target (Video Engine domain).
+    pub vp_tex: Option<ID3D11Texture2D>,
+    /// Clean 3D-engine RGBA8 texture copied via VRAM CopyResource and registered in WGL_NV_DX_interop2.
     pub rgba_tex: Option<ID3D11Texture2D>,
     staging_rgba: Option<(u32, u32, ID3D11Texture2D)>,
     pub width: u32,
@@ -33,6 +36,7 @@ impl GpuSharedFrame {
         Self {
             d3d_device,
             d3d_ctx,
+            vp_tex: None,
             rgba_tex: None,
             staging_rgba: None,
             width: 0,
@@ -59,9 +63,9 @@ impl GpuSharedFrame {
         self.rgba_tex.as_ref().map(|t| t.as_raw())
     }
 
-    /// Ensure the VRAM RGBA8 render target exists for `(w, h)`. Returns `true` if newly allocated.
+    /// Ensure both the VideoProcessor target (`vp_tex`) and 3D-interop target (`rgba_tex`) exist for `(w, h)`.
     pub fn ensure_rgba_tex(&mut self, w: u32, h: u32) -> windows::core::Result<bool> {
-        if self.rgba_tex.is_some() && self.width == w && self.height == h {
+        if self.vp_tex.is_some() && self.rgba_tex.is_some() && self.width == w && self.height == h {
             return Ok(false);
         }
         let desc = D3D11_TEXTURE2D_DESC {
@@ -79,12 +83,14 @@ impl GpuSharedFrame {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut tex: Option<ID3D11Texture2D> = None;
+        let mut vp: Option<ID3D11Texture2D> = None;
+        let mut gl: Option<ID3D11Texture2D> = None;
         unsafe {
-            self.d3d_device
-                .CreateTexture2D(&desc, None, Some(&mut tex))?;
+            self.d3d_device.CreateTexture2D(&desc, None, Some(&mut vp))?;
+            self.d3d_device.CreateTexture2D(&desc, None, Some(&mut gl))?;
         }
-        self.rgba_tex = tex;
+        self.vp_tex = vp;
+        self.rgba_tex = gl;
         self.width = w;
         self.height = h;
         self.generation = self.generation.wrapping_add(1).max(1);

@@ -61,7 +61,7 @@ mod wgl_interop {
     use windows::core::PCSTR;
     use windows::Win32::Graphics::OpenGL::wglGetProcAddress;
 
-    const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
+    const WGL_ACCESS_READ_WRITE_NV: u32 = 0x0001;
 
     type FnDxOpenDevice = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
     type FnDxCloseDevice = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -144,7 +144,7 @@ mod wgl_interop {
                         d3d_tex_raw,
                         gl_tex_id,
                         gl_target,
-                        WGL_ACCESS_READ_ONLY_NV,
+                        WGL_ACCESS_READ_WRITE_NV,
                     );
                     if obj.is_null() {
                         self.disabled = true;
@@ -273,10 +273,21 @@ impl YuvGlRenderer {
                                 }
                                 gl.active_texture(glow::TEXTURE0);
                                 gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_interop));
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_MIN_FILTER,
+                                    glow::LINEAR as i32,
+                                );
+                                gl.tex_parameter_i32(
+                                    glow::TEXTURE_2D,
+                                    glow::TEXTURE_MAG_FILTER,
+                                    glow::LINEAR as i32,
+                                );
                                 if let Some(ref loc) = self.loc_y {
                                     gl.uniform_1_i32(Some(loc), 0);
                                 }
                                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                                gl.flush();
                                 gl.bind_texture(glow::TEXTURE_2D, None);
                                 gl.bind_vertex_array(None);
                                 gl.use_program(None);
