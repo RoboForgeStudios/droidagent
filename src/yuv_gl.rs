@@ -294,7 +294,12 @@ impl YuvGlRenderer {
                             unsafe {
                                 if corner_radius > 0.5 {
                                     gl.enable(glow::BLEND);
-                                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                                    gl.blend_func_separate(
+                                        glow::SRC_ALPHA,
+                                        glow::ONE_MINUS_SRC_ALPHA,
+                                        glow::ONE,
+                                        glow::ONE_MINUS_SRC_ALPHA,
+                                    );
                                 } else {
                                     gl.disable(glow::BLEND);
                                 }
@@ -401,7 +406,12 @@ impl YuvGlRenderer {
         unsafe {
             if corner_radius > 0.5 {
                 gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.blend_func_separate(
+                    glow::SRC_ALPHA,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                );
             } else {
                 gl.disable(glow::BLEND);
             }
