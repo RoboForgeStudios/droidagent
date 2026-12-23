@@ -78,7 +78,6 @@ fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>> {
 }
 
 struct DockIcons {
-    app: TextureHandle,
     pause: TextureHandle,
     play: TextureHandle,
     xray: TextureHandle,
@@ -93,7 +92,6 @@ struct DockIcons {
 impl DockIcons {
     fn load(ctx: &egui::Context) -> Self {
         Self {
-            app: load_icon_tex(ctx, "ic_app", PNG_APP_ICON),
             pause: load_icon_tex(ctx, "ic_pause", PNG_PAUSE),
             play: load_icon_tex(ctx, "ic_play", PNG_PLAY),
             xray: load_icon_tex(ctx, "ic_xray", PNG_XRAY),
@@ -1579,13 +1577,13 @@ impl NativeMirrorApp {
                     }),
             )
             .show(ctx, |ui| {
-                // Floating dark-glass pill container (like Xcode Simulator bezel toolbar!)
+                // Floating smoked-obsidian translucent pill container (pure black glass, zero blue tint!)
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(13, 17, 25, 244))
+                    .fill(Color32::from_rgba_unmultiplied(6, 6, 8, 196))
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 74)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
                     .inner_margin(egui::Margin {
-                        left: 10,
+                        left: 12,
                         right: 6,
                         top: 2,
                         bottom: 2,
@@ -1613,38 +1611,30 @@ impl NativeMirrorApp {
                         }
 
                         ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.spacing_mut().item_spacing.x = 6.0;
 
-                            // Left: logo + status dot + live FPS (and model when wide)
-                            let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                            ui.painter().image(
-                                self.icons.app.id(),
-                                icon_r,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-
+                            // Minimalist Xcode-style left indicator: live status dot + model & FPS (no logo clutter!)
                             let dot_col = if paused { ACCENT_AMBER } else { ACCENT_EMERALD };
-                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                            ui.painter().circle_filled(dr.center(), 2.8, dot_col);
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.0, dot_col);
 
                             if wide {
                                 let label = if !self.rt.session.model.is_empty() {
-                                    format!("droidagent · {} · {:.0} fps", self.rt.session.model, meta.fps)
+                                    format!("{} · {:.0} fps", self.rt.session.model, meta.fps)
                                 } else {
-                                    format!("droidagent · {:.0} fps", meta.fps)
+                                    format!("{:.0} fps", meta.fps)
                                 };
                                 ui.label(
                                     egui::RichText::new(label)
                                         .size(11.0)
-                                        .color(TXT_PRIMARY)
+                                        .color(Color32::from_rgb(228, 228, 234))
                                         .monospace(),
                                 );
                             } else {
                                 ui.label(
                                     egui::RichText::new(format!("{:.0} fps", meta.fps))
                                         .size(10.5)
-                                        .color(TXT_MUTED)
+                                        .color(Color32::from_rgb(190, 190, 198))
                                         .monospace(),
                                 );
                             }
