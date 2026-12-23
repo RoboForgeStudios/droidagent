@@ -175,6 +175,13 @@ sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbc
 
 See [examples/policy.example.toml](examples/policy.example.toml) to configure `allow_packages`, `deny_packages` (e.g. banking apps), `confirm_packages`, and `max_actions_per_minute`.
 
+## For Contributors, Forkers & AI Coding Agents
+
+Want to fork `droidagent`, add a native macOS VideoToolbox / Linux VA-API hardware decoder, add new MCP tools, or hand the repo to an AI coding agent?
+
+* **[HANDOFF.md](HANDOFF.md)** — Complete technical architecture, binary & NDJSON wire protocols, zero-copy GPU pipeline internals, battle-tested invariants/gotchas, and step-by-step extension cookbooks.
+* **[AGENTS.md](AGENTS.md)** — Compact machine-focused quickstart & safety checklist automatically picked up by Claude Code, Codex, Cursor, and Antigravity.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
