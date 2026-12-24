@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVER_JAR_BYTES: &[u8] = include_bytes!("../assets/droidagent-server.jar");
@@ -136,7 +137,7 @@ pub struct ServerSession {
     pub display_id: u32,
     pub width: u32,
     pub height: u32,
-    child: Child,
+    child: Mutex<Option<Child>>,
 }
 
 impl ServerSession {
@@ -309,8 +310,25 @@ impl ServerSession {
             display_id,
             width,
             height,
-            child,
+            child: Mutex::new(Some(child)),
         })
+    }
+
+    pub fn force_cleanup(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        for port in [self.video_port, self.ctrl_port] {
+            let _ = Command::new(&self.adb)
+                .args(["-s", &self.serial, "forward", "--remove", &format!("tcp:{port}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 
     pub fn launch_app(&self, package: &str) -> bool {
@@ -337,15 +355,6 @@ impl ServerSession {
 
 impl Drop for ServerSession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        for port in [self.video_port, self.ctrl_port] {
-            let _ = Command::new(&self.adb)
-                .args(["-s", &self.serial, "forward", "--remove", &format!("tcp:{port}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        self.force_cleanup();
     }
 }

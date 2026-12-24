@@ -123,11 +123,57 @@ struct GhostMark {
     created: Instant,
 }
 
+#[cfg(windows)]
+fn get_primary_work_area_logical() -> Option<(f32, f32, f32, f32)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn SystemParametersInfoW(ui_action: u32, ui_param: u32, pv_param: *mut WinRect, f_win_ini: u32) -> i32;
+        fn GetDpiForSystem() -> u32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rc = WinRect::default();
+    unsafe {
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc, 0) == 0 {
+            return None;
+        }
+        let dpi = GetDpiForSystem();
+        let scale = if dpi >= 72 { dpi as f32 / 96.0 } else { 1.0 };
+        let w = (rc.right - rc.left) as f32 / scale;
+        let h = (rc.bottom - rc.top) as f32 / scale;
+        if w < 320.0 || h < 320.0 {
+            return None;
+        }
+        Some((rc.left as f32 / scale, rc.top as f32 / scale, w, h))
+    }
+}
+
 pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Handle) -> Result<()> {
     let dev_w = rt.session.width.max(360) as f32;
     let dev_h = rt.session.height.max(640) as f32;
-    let init_h = 790.0_f32;
-    let init_w = ((init_h - TITLEBAR_HEIGHT - 24.0) * (dev_w / dev_h) + 34.0).round();
+
+    #[cfg(windows)]
+    let work_area = get_primary_work_area_logical();
+    #[cfg(not(windows))]
+    let work_area: Option<(f32, f32, f32, f32)> = None;
+
+    let (init_h, init_pos) = if let Some((wl, wt, ww, wh)) = work_area {
+        let max_h = (wh - 28.0).max(500.0);
+        let h = (wh * 0.88).clamp(500.0, max_h.min(790.0)).round();
+        let w = ((h - TITLEBAR_HEIGHT - 32.0) * (dev_w / dev_h) + 38.0).round();
+        let x = wl + ((ww - w) * 0.5).max(8.0);
+        let y = wt + ((wh - h) * 0.5).max(6.0);
+        (h, Some(Pos2::new(x, y)))
+    } else {
+        (720.0_f32, None)
+    };
+    let init_w = ((init_h - TITLEBAR_HEIGHT - 32.0) * (dev_w / dev_h) + 38.0).round();
 
     let (iw, ih, irgba) = decode_png_rgba(PNG_APP_ICON);
     let app_icon = IconData {
@@ -142,15 +188,19 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
         "Android".into()
     };
     let title = format!("droidagent · {dev_label}");
+    let mut vp = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_icon(Arc::new(app_icon))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([260.0, 480.0])
+        .with_resizable(true);
+    if let Some(pos) = init_pos {
+        vp = vp.with_position(pos);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title)
-            .with_icon(Arc::new(app_icon))
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_inner_size([init_w, init_h])
-            .with_min_inner_size([280.0, 500.0])
-            .with_resizable(true),
+        viewport: vp,
         vsync: true,
         ..Default::default()
     };
@@ -1812,7 +1862,9 @@ impl NativeMirrorApp {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max));
         }
         if do_close {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            // Kill on-device server & adb forwards immediately, then exit cleanly so the terminal never hangs!
+            self.rt.session.force_cleanup();
+            std::process::exit(0);
         }
     }
 
@@ -1868,6 +1920,7 @@ impl eframe::App for NativeMirrorApp {
         if let Some(gl) = gl {
             self.yuv_gl.lock().unwrap().destroy(gl);
         }
+        self.rt.session.force_cleanup();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
