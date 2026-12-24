@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(
     name = "droidagent",
-    version = "1.0.7",
+    version = "1.0.8",
     about = "Zero-DLL Native GPU Android Mirror, Floating Phone Silhouette, Inspector & 23-tool MCP Server"
 )]
 struct Cli {
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
 
     match command {
         Commands::Doctor => {
-            println!("droidagent   : v1.0.7 (Zero-Copy GPU mirror + Inspector + 23-tool MCP)");
+            println!("droidagent   : v1.0.8 (Zero-Copy GPU mirror + Inspector + 23-tool MCP)");
             println!("Embedded JAR : {} bytes", adb::SERVER_JAR_BYTES.len());
             match adb::find_adb() {
                 Ok(p) => {
@@ -167,7 +167,11 @@ fn main() -> Result<()> {
                     rt.session.serial, rt.session.width, rt.session.height, max_fps
                 );
                 println!("Shortcuts: Ctrl+S=Copy Screenshot | Ctrl+V=Paste | Right-click=Back | Middle=Home | F11=Fullscreen | Tab=Studio");
-                native_mirror::run_native_mirror(rt, tokio_rt.handle().clone())?;
+                let res = native_mirror::run_native_mirror(rt, tokio_rt.handle().clone());
+                // Avoid hanging in tokio::Runtime::drop when background adb/socket tasks are winding down
+                tokio_rt.shutdown_timeout(Duration::from_millis(200));
+                res?;
+                std::process::exit(0);
             }
         }
         Commands::Bench { serial } => {

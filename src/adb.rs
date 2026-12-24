@@ -337,6 +337,8 @@ impl ServerSession {
 
 impl Drop for ServerSession {
     fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         for port in [self.video_port, self.ctrl_port] {
             let _ = Command::new(&self.adb)
                 .args(["-s", &self.serial, "forward", "--remove", &format!("tcp:{port}")])
@@ -345,7 +347,5 @@ impl Drop for ServerSession {
                 .stderr(Stdio::null())
                 .status();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
