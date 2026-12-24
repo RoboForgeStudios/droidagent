@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(
     name = "droidagent",
-    version = "1.0.6",
+    version = "1.0.7",
     about = "Zero-DLL Native GPU Android Mirror, Floating Phone Silhouette, Inspector & 23-tool MCP Server"
 )]
 struct Cli {
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
 
     match command {
         Commands::Doctor => {
-            println!("droidagent   : v1.0.6 (Zero-Copy GPU mirror + Inspector + 23-tool MCP)");
+            println!("droidagent   : v1.0.7 (Zero-Copy GPU mirror + Inspector + 23-tool MCP)");
             println!("Embedded JAR : {} bytes", adb::SERVER_JAR_BYTES.len());
             match adb::find_adb() {
                 Ok(p) => {

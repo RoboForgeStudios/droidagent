@@ -36,7 +36,6 @@ const ACCENT_CYAN: Color32 = Color32::from_rgb(96, 152, 206);     // muted steel
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(78, 168, 122);  // muted ok green
 const ACCENT_AMBER: Color32 = Color32::from_rgb(204, 152, 66);    // muted warning ochre
 const ACCENT_ROSE: Color32 = Color32::from_rgb(204, 92, 100);     // muted error red
-const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 146, 160);  // neutral slate (no neon purple)
 
 // Official Google Material Symbols Rounded (Apache-2.0) + custom app logo (64x64 RGBA PNGs)
 const PNG_APP_ICON: &[u8] = include_bytes!("../assets/icons/app_icon.png");
