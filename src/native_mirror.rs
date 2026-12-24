@@ -21,21 +21,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DRAWER_WIDTH: f32 = 356.0;
 const TITLEBAR_HEIGHT: f32 = 44.0; // Floating Xcode Simulator-style pill toolbar + gap
 
-// Pro Dark-Glass Palette (solid RGB hairlines — avoids premultiplied additive white glow!)
-const BG_PANEL: Color32 = Color32::from_rgb(11, 14, 20);
-const BG_CARD: Color32 = Color32::from_rgb(17, 21, 30);
-const BG_SURFACE: Color32 = Color32::from_rgb(24, 30, 42);
-const BG_INPUT: Color32 = Color32::from_rgb(13, 17, 24);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 39, 53);
-const BORDER_MED: Color32 = Color32::from_rgb(52, 65, 86);
-const TXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 248);
-const TXT_MUTED: Color32 = Color32::from_rgb(142, 155, 176);
-const TXT_DIM: Color32 = Color32::from_rgb(96, 108, 128);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
-const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
-const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+// Neutral Engineering Inspector Palette (solid RGB hairlines — avoids premultiplied additive white glow)
+const BG_PANEL: Color32 = Color32::from_rgb(16, 17, 19);
+const BG_CARD: Color32 = Color32::from_rgb(22, 23, 27);
+const BG_SURFACE: Color32 = Color32::from_rgb(30, 32, 37);
+const BG_INPUT: Color32 = Color32::from_rgb(13, 14, 16);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 45, 51);
+const BORDER_MED: Color32 = Color32::from_rgb(58, 62, 70);
+const BORDER_TOOLBAR: Color32 = Color32::from_rgb(82, 88, 98);
+const TXT_PRIMARY: Color32 = Color32::from_rgb(228, 231, 236);
+const TXT_MUTED: Color32 = Color32::from_rgb(154, 160, 170);
+const TXT_DIM: Color32 = Color32::from_rgb(106, 112, 122);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(96, 152, 206);     // muted steel-blue (focus / active only)
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(78, 168, 122);  // muted ok green
+const ACCENT_AMBER: Color32 = Color32::from_rgb(204, 152, 66);    // muted warning ochre
+const ACCENT_ROSE: Color32 = Color32::from_rgb(204, 92, 100);     // muted error red
+const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 146, 160);  // neutral slate (no neon purple)
 
 // Official Google Material Symbols Rounded (Apache-2.0) + custom app logo (64x64 RGBA PNGs)
 const PNG_APP_ICON: &[u8] = include_bytes!("../assets/icons/app_icon.png");
@@ -190,7 +191,7 @@ pub fn run_native_mirror(rt: Arc<AgentRuntime>, tokio_handle: tokio::runtime::Ha
             visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
             visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
             visuals.widgets.active.corner_radius = CornerRadius::same(7);
-            visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(34, 211, 238, 60);
+            visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(96, 152, 206, 60);
             visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
             cc.egui_ctx.set_visuals(visuals);
 
@@ -644,54 +645,39 @@ impl NativeMirrorApp {
                 let card_w = (ui.available_width() - 2.0).max(200.0);
                 let card_h = (ui.available_height() - 2.0).max(200.0);
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(12, 15, 22))
-                    .corner_radius(CornerRadius::same(16))
+                    .fill(BG_PANEL)
+                    .corner_radius(CornerRadius::same(10))
                     .inner_margin(egui::Margin {
-                        left: 13,
-                        right: 13,
-                        top: 12,
-                        bottom: 12,
+                        left: 12,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
                     })
                     .stroke(Stroke::new(1.0_f32, BORDER_MED))
                     .show(ui, |ui| {
-                        ui.set_width((card_w - 26.0).max(160.0));
-                        ui.set_min_height((card_h - 24.0).max(160.0));
-                        ui.set_max_width((card_w - 26.0).max(160.0));
-                // ── 1. HEADER: Brand + App Package + Mode Badge + Decoder Badge ──
+                        ui.set_width((card_w - 24.0).max(160.0));
+                        ui.set_min_height((card_h - 20.0).max(160.0));
+                        ui.set_max_width((card_w - 24.0).max(160.0));
+                // ── 1. HEADER: Inspector + Mode/Decoder Tags ──
                 ui.horizontal(|ui| {
                     let dot_col = if paused { ACCENT_AMBER } else { ACCENT_EMERALD };
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, dot_col);
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.0, dot_col);
                     ui.label(
-                        egui::RichText::new("droidagent Studio")
-                            .size(13.5)
+                        egui::RichText::new("Inspector")
+                            .size(12.5)
                             .strong()
                             .color(TXT_PRIMARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (mode_txt, mode_fg, mode_bg) = match report_opt.as_ref().map(|r| r.env.mode) {
-                            Some(AppMode::GameCanvas) => (
-                                "GAME",
-                                ACCENT_VIOLET,
-                                Color32::from_rgba_unmultiplied(167, 139, 250, 32),
-                            ),
-                            Some(AppMode::Compose) => (
-                                "COMPOSE",
-                                ACCENT_CYAN,
-                                Color32::from_rgba_unmultiplied(34, 211, 238, 28),
-                            ),
-                            Some(AppMode::Flutter) => (
-                                "FLUTTER",
-                                Color32::from_rgb(96, 165, 250),
-                                Color32::from_rgba_unmultiplied(96, 165, 250, 28),
-                            ),
-                            _ => (
-                                "VIEWS",
-                                TXT_MUTED,
-                                Color32::from_rgba_unmultiplied(148, 163, 184, 24),
-                            ),
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mode_txt = match report_opt.as_ref().map(|r| r.env.mode) {
+                            Some(AppMode::GameCanvas) => "GAME",
+                            Some(AppMode::Compose) => "COMPOSE",
+                            Some(AppMode::Flutter) => "FLUTTER",
+                            _ => "VIEWS",
                         };
-                        draw_badge(ui, mode_txt, mode_fg, mode_bg);
+                        draw_badge(ui, mode_txt, TXT_MUTED, BG_SURFACE);
                         let dec_short = if meta.decoder_name.contains("Zero-Copy") {
                             "NVDEC"
                         } else if meta.decoder_name.contains("D3D11") {
@@ -699,12 +685,7 @@ impl NativeMirrorApp {
                         } else {
                             "SW"
                         };
-                        draw_badge(
-                            ui,
-                            dec_short,
-                            ACCENT_EMERALD,
-                            Color32::from_rgba_unmultiplied(52, 211, 153, 24),
-                        );
+                        draw_badge(ui, dec_short, TXT_MUTED, BG_SURFACE);
                     });
                 });
 
@@ -758,7 +739,7 @@ impl NativeMirrorApp {
 
                 ui.add_space(10.0);
 
-                // ── 2. HERO AI ACTIONS: Copy AI Review Packet + Motion 2x2 Storyboard ──
+                // ── 2. ENGINEERING ACTIONS: Copy Report (Markdown + PNG) & Capture 2x2 ──
                 let copied_review = self
                     .review_copied_until
                     .map(|u| Instant::now() < u)
@@ -767,89 +748,74 @@ impl NativeMirrorApp {
                     ctx.request_repaint_after(Duration::from_millis(150));
                 }
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let total_w = ui.available_width();
-                    let review_w = (total_w - 8.0) * 0.62;
-                    let motion_w = total_w - 8.0 - review_w;
+                    let review_w = (total_w - 6.0) * 0.60;
+                    let motion_w = total_w - 6.0 - review_w;
 
                     let (r_lbl, r_bg, r_stroke, r_txt) = if review_busy {
-                        (
-                            "Building Packet...",
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 28),
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 110),
-                            ACCENT_CYAN,
-                        )
+                        ("Collecting...", BG_SURFACE, BORDER_MED, TXT_MUTED)
                     } else if copied_review {
-                        (
-                            "Copied AI Packet!",
-                            Color32::from_rgba_unmultiplied(16, 185, 129, 46),
-                            Color32::from_rgba_unmultiplied(52, 211, 153, 180),
-                            ACCENT_EMERALD,
-                        )
+                        ("Copied", BG_SURFACE, ACCENT_EMERALD, ACCENT_EMERALD)
                     } else {
-                        (
-                            "Copy AI Review",
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 36),
-                            Color32::from_rgba_unmultiplied(34, 211, 238, 150),
-                            Color32::from_rgb(165, 243, 252),
-                        )
+                        ("Copy Report", BG_SURFACE, BORDER_MED, TXT_PRIMARY)
                     };
-                    if sleek_pill_btn(ui, r_lbl, review_w, 32.0, r_bg, r_stroke, r_txt)
-                        .on_hover_text("Copy full Markdown Review Packet (Vitals + Logcat + UX Audit + Screenshot path) for Claude / Codex / Antigravity")
+                    if sleek_pill_btn(ui, r_lbl, review_w, 28.0, r_bg, r_stroke, r_txt)
+                        .on_hover_text("Copy Markdown diagnostic packet (gfxinfo + meminfo + logcat + UX audit + screenshot path)")
                         .clicked()
                     {
                         self.trigger_copy_ai_review(ctx);
                     }
 
-                    let m_lbl = if motion_busy { "Capturing..." } else { "Motion 2×2" };
+                    let m_lbl = if motion_busy { "Capturing..." } else { "Capture 2×2" };
                     if sleek_pill_btn(
                         ui,
                         m_lbl,
                         motion_w,
-                        32.0,
-                        Color32::from_rgba_unmultiplied(167, 139, 250, 26),
-                        Color32::from_rgba_unmultiplied(167, 139, 250, 110),
-                        Color32::from_rgb(221, 214, 254),
+                        28.0,
+                        BG_SURFACE,
+                        BORDER_SUBTLE,
+                        TXT_MUTED,
                     )
-                    .on_hover_text("Capture 4 live frames over 1.0s as a 2×2 timestamped storyboard & copy to clipboard (ideal for games & animations)")
+                    .on_hover_text("Capture 4 frames over 1.0s as a 2×2 timestamped contact sheet and copy to clipboard")
                     .clicked()
                     {
                         self.trigger_motion_storyboard(ctx);
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
-                // ── 3. SEGMENTED TAB CONTROL: Vitals | Inspect | Live ──
+                // ── 3. SEGMENTED TABS: Vitals | Audit | Logs ──
                 let issue_cnt = report_opt.as_ref().map(|r| r.ux_issues.len()).unwrap_or(0);
                 let err_cnt = report_opt.as_ref().map(|r| r.logs.error_count).unwrap_or(0);
 
                 egui::Frame::new()
                     .fill(BG_INPUT)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::same(3))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let tw = (ui.available_width() - 6.0) / 3.0;
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let tw = (ui.available_width() - 4.0) / 3.0;
                             let tabs = [
                                 (StudioTab::Vitals, "Vitals".to_string(), None),
                                 (
                                     StudioTab::Inspect,
                                     if issue_cnt > 0 {
-                                        format!("Inspect ({issue_cnt})")
+                                        format!("Audit ({issue_cnt})")
                                     } else {
-                                        "Inspect".to_string()
+                                        "Audit".to_string()
                                     },
                                     if issue_cnt > 0 { Some(ACCENT_AMBER) } else { None },
                                 ),
                                 (
                                     StudioTab::Live,
                                     if err_cnt > 0 {
-                                        format!("Live ({err_cnt})")
+                                        format!("Logs ({err_cnt})")
                                     } else {
-                                        "Live".to_string()
+                                        "Logs".to_string()
                                     },
                                     if err_cnt > 0 { Some(ACCENT_ROSE) } else { None },
                                 ),
@@ -922,9 +888,9 @@ impl NativeMirrorApp {
                                 "Allow",
                                 bw,
                                 24.0,
-                                Color32::from_rgba_unmultiplied(52, 211, 153, 22),
-                                Color32::from_rgba_unmultiplied(52, 211, 153, 75),
-                                ACCENT_EMERALD,
+                                BG_SURFACE,
+                                BORDER_SUBTLE,
+                                TXT_PRIMARY,
                             )
                             .on_hover_text("Auto-allow Android permission dialog")
                             .clicked()
@@ -967,9 +933,9 @@ impl NativeMirrorApp {
                                 "Send",
                                 48.0,
                                 26.0,
-                                Color32::from_rgba_unmultiplied(34, 211, 238, 30),
-                                Color32::from_rgba_unmultiplied(34, 211, 238, 90),
-                                ACCENT_CYAN,
+                                BG_SURFACE,
+                                BORDER_MED,
+                                TXT_PRIMARY,
                             )
                             .clicked()
                                 || enter)
@@ -1153,34 +1119,34 @@ impl NativeMirrorApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                     if r.logs.crash_detected {
-                        draw_badge(ui, "CRASH!", ACCENT_ROSE, Color32::from_rgba_unmultiplied(251, 113, 133, 36));
+                        draw_badge(ui, "CRASH", ACCENT_ROSE, BG_SURFACE);
                     } else {
-                        draw_badge(ui, "0 Crashes", ACCENT_EMERALD, Color32::from_rgba_unmultiplied(52, 211, 153, 24));
+                        draw_badge(ui, "0 crashes", ACCENT_EMERALD, BG_SURFACE);
                     }
                     if r.logs.error_count > 0 {
                         draw_badge(
                             ui,
-                            &format!("{} Log Errors", r.logs.error_count),
+                            &format!("{} errors", r.logs.error_count),
                             ACCENT_ROSE,
-                            Color32::from_rgba_unmultiplied(251, 113, 133, 30),
+                            BG_SURFACE,
                         );
                     }
                     if r.logs.skipped_frames_count > 0 {
                         draw_badge(
                             ui,
-                            &format!("{} Skipped Frames", r.logs.skipped_frames_count),
+                            &format!("{} skipped", r.logs.skipped_frames_count),
                             ACCENT_AMBER,
-                            Color32::from_rgba_unmultiplied(251, 191, 36, 28),
+                            BG_SURFACE,
                         );
                     }
                     if r.ux_issues.is_empty() {
-                        draw_badge(ui, "UX Clean", ACCENT_EMERALD, Color32::from_rgba_unmultiplied(52, 211, 153, 24));
+                        draw_badge(ui, "0 findings", ACCENT_EMERALD, BG_SURFACE);
                     } else {
                         draw_badge(
                             ui,
-                            &format!("{} Findings", r.ux_issues.len()),
+                            &format!("{} findings", r.ux_issues.len()),
                             ACCENT_AMBER,
-                            Color32::from_rgba_unmultiplied(251, 191, 36, 28),
+                            BG_SURFACE,
                         );
                     }
                 });
@@ -1210,15 +1176,11 @@ impl NativeMirrorApp {
             ui.spacing_mut().item_spacing.x = 8.0;
             let bw = (ui.available_width() - 8.0) * 0.5;
             let (x_bg, x_st, x_tc) = if self.xray_on {
-                (
-                    Color32::from_rgba_unmultiplied(34, 211, 238, 36),
-                    Color32::from_rgba_unmultiplied(34, 211, 238, 150),
-                    ACCENT_CYAN,
-                )
+                (BG_SURFACE, ACCENT_CYAN, TXT_PRIMARY)
             } else {
                 (BG_CARD, BORDER_SUBTLE, TXT_MUTED)
             };
-            if sleek_pill_btn(ui, "UI X-Ray (Alt+X)", bw, 28.0, x_bg, x_st, x_tc).clicked() {
+            if sleek_pill_btn(ui, "UI Bounds (Alt+X)", bw, 26.0, x_bg, x_st, x_tc).clicked() {
                 self.xray_on = !self.xray_on;
                 if self.xray_on {
                     self.trigger_refresh_ui(ctx);
@@ -1226,15 +1188,11 @@ impl NativeMirrorApp {
             }
 
             let (g_bg, g_st, g_tc) = if self.grid_on {
-                (
-                    Color32::from_rgba_unmultiplied(167, 139, 250, 36),
-                    Color32::from_rgba_unmultiplied(167, 139, 250, 150),
-                    ACCENT_VIOLET,
-                )
+                (BG_SURFACE, ACCENT_CYAN, TXT_PRIMARY)
             } else {
                 (BG_CARD, BORDER_SUBTLE, TXT_MUTED)
             };
-            if sleek_pill_btn(ui, "Game Grid (Alt+G)", bw, 28.0, g_bg, g_st, g_tc)
+            if sleek_pill_btn(ui, "Coord Grid (Alt+G)", bw, 26.0, g_bg, g_st, g_tc)
                 .on_hover_text("Overlay A1..D8 pixel coordinate grid over phone (ideal for Unity/Godot/Unreal games)")
                 .clicked()
             {
@@ -1256,9 +1214,9 @@ impl NativeMirrorApp {
                             "Copy Selector",
                             86.0,
                             20.0,
-                            Color32::from_rgba_unmultiplied(52, 211, 153, 24),
-                            Color32::from_rgba_unmultiplied(52, 211, 153, 90),
-                            ACCENT_EMERALD,
+                            BG_SURFACE,
+                            BORDER_MED,
+                            TXT_PRIMARY,
                         )
                         .clicked()
                         {
@@ -1289,10 +1247,10 @@ impl NativeMirrorApp {
                             .monospace(),
                     );
                     if (n.flags & 1) != 0 {
-                        draw_badge(ui, "clickable", ACCENT_CYAN, Color32::from_rgba_unmultiplied(34, 211, 238, 26));
+                        draw_badge(ui, "clickable", TXT_MUTED, BG_SURFACE);
                     }
                     if (n.flags & 2) != 0 {
-                        draw_badge(ui, "editable", ACCENT_VIOLET, Color32::from_rgba_unmultiplied(167, 139, 250, 26));
+                        draw_badge(ui, "editable", TXT_MUTED, BG_SURFACE);
                     }
                 });
                 if !n.rid.is_empty() {
@@ -1577,11 +1535,11 @@ impl NativeMirrorApp {
                     }),
             )
             .show(ctx, |ui| {
-                // Floating smoked-obsidian translucent pill container (pure black glass, black border!)
+                // Floating dark smoked-glass pill container with subtle soft-light hairline border
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(6, 6, 8, 212))
-                    .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 22)))
+                    .fill(Color32::from_rgba_unmultiplied(12, 13, 16, 228))
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0_f32, BORDER_TOOLBAR))
                     .inner_margin(egui::Margin {
                         left: 12,
                         right: 6,
@@ -2781,8 +2739,8 @@ fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(10))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
@@ -2792,11 +2750,11 @@ fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 fn draw_badge(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 64)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(9.5).color(fg).strong().monospace());
+            ui.label(egui::RichText::new(text).size(9.5).color(fg).monospace());
         });
 }
 
@@ -2812,30 +2770,33 @@ fn sleek_pill_btn(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let hovered = resp.hovered();
     let fill = if hovered {
-        Color32::from_rgba_unmultiplied(
-            bg.r().saturating_add(14),
-            bg.g().saturating_add(16),
-            bg.b().saturating_add(22),
-            bg.a().max(42),
-        )
+        if bg == Color32::TRANSPARENT {
+            BG_SURFACE
+        } else {
+            Color32::from_rgb(
+                bg.r().saturating_add(12),
+                bg.g().saturating_add(12),
+                bg.b().saturating_add(14),
+            )
+        }
     } else {
         bg
     };
     let border = if hovered && stroke != Color32::TRANSPARENT {
-        Color32::from_rgba_unmultiplied(stroke.r(), stroke.g(), stroke.b(), stroke.a().saturating_add(45))
+        BORDER_TOOLBAR
     } else {
         stroke
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     if border != Color32::TRANSPARENT {
         ui.painter()
-            .rect_stroke(rect, CornerRadius::same(7), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+            .rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, border), StrokeKind::Inside);
     }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         text,
-        FontId::proportional(11.5),
+        FontId::proportional(11.0),
         if hovered { TXT_PRIMARY } else { fg },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2849,29 +2810,29 @@ fn metric_tile(
     sub: &str,
     val_col: Color32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 62.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(9), BG_CARD);
-    p.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, BORDER_SUBTLE), StrokeKind::Inside);
+    p.rect_filled(rect, CornerRadius::same(6), BG_CARD);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, BORDER_SUBTLE), StrokeKind::Inside);
     p.text(
-        Pos2::new(rect.left() + 9.0, rect.top() + 8.0),
+        Pos2::new(rect.left() + 8.0, rect.top() + 7.0),
         Align2::LEFT_TOP,
         label,
-        FontId::proportional(9.5),
+        FontId::monospace(9.0),
         TXT_DIM,
     );
     p.text(
-        Pos2::new(rect.left() + 9.0, rect.top() + 23.0),
+        Pos2::new(rect.left() + 8.0, rect.top() + 21.0),
         Align2::LEFT_TOP,
         value,
-        FontId::monospace(15.5),
+        FontId::monospace(15.0),
         val_col,
     );
     p.text(
-        Pos2::new(rect.left() + 9.0, rect.bottom() - 8.0),
+        Pos2::new(rect.left() + 8.0, rect.bottom() - 7.0),
         Align2::LEFT_BOTTOM,
         sub,
-        FontId::monospace(9.5),
+        FontId::monospace(9.0),
         TXT_DIM,
     );
 }
@@ -2883,47 +2844,64 @@ fn render_issue_row(ui: &mut egui::Ui, issue: &UxIssue, pinned: Option<&UxIssue>
     let col = match issue.severity.as_str() {
         "error" => ACCENT_ROSE,
         "warn" => ACCENT_AMBER,
-        _ => ACCENT_CYAN,
+        _ => TXT_MUTED,
     };
-    let bg = if is_pinned {
-        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34)
-    } else {
-        BG_INPUT
-    };
-    let stroke = if is_pinned {
-        col
-    } else {
-        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55)
-    };
+    let bg = if is_pinned { BG_SURFACE } else { BG_INPUT };
+    let border = if is_pinned { col } else { BORDER_SUBTLE };
     let mut clicked = false;
     egui::Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, stroke))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 8,
+            top: 5,
+            bottom: 5,
+        })
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            let full = ui.available_width();
+            ui.set_width(full);
             let resp = ui
                 .vertical(|ui| {
                     ui.horizontal(|ui| {
-                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.0, col);
+                        let tag = match issue.severity.as_str() {
+                            "error" => "ERR",
+                            "warn" => "WRN",
+                            _ => "INF",
+                        };
                         ui.label(
-                            egui::RichText::new(&issue.title)
-                                .size(11.0)
-                                .color(TXT_PRIMARY)
+                            egui::RichText::new(tag)
+                                .size(9.0)
+                                .color(col)
+                                .monospace()
                                 .strong(),
                         );
+                        ui.label(
+                            egui::RichText::new(&issue.title)
+                                .size(10.8)
+                                .color(TXT_PRIMARY),
+                        );
                     });
-                    ui.label(egui::RichText::new(&issue.detail).size(10.0).color(TXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(&issue.detail)
+                            .size(9.8)
+                            .color(TXT_MUTED)
+                            .monospace(),
+                    );
                 })
                 .response
                 .interact(Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let bar = Rect::from_min_max(
+                Pos2::new(resp.rect.left() - 10.0, resp.rect.top() - 4.0),
+                Pos2::new(resp.rect.left() - 8.0, resp.rect.bottom() + 4.0),
+            );
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, col);
             if resp.clicked() {
                 clicked = true;
             }
         });
-    ui.add_space(4.0);
+    ui.add_space(3.0);
     clicked
 }

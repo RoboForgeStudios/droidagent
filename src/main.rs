@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(
     name = "droidagent",
-    version = "1.0.5",
-    about = "Zero-DLL Native GPU Android Mirror, Floating Phone Silhouette, AI Studio & 23-tool MCP Server"
+    version = "1.0.6",
+    about = "Zero-DLL Native GPU Android Mirror, Floating Phone Silhouette, Inspector & 23-tool MCP Server"
 )]
 struct Cli {
+    /// Subcommand to run. When omitted (e.g. double-clicked or pinned to the Windows taskbar),
+    /// launches the native GPU mirror directly just like scrcpy.
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -75,9 +77,22 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    match cli.command {
+    let command = cli.command.unwrap_or(Commands::Mirror {
+        serial: None,
+        display_id: 0,
+        max_size: 0,
+        bit_rate: 12_000_000,
+        max_fps: 60,
+        policy: None,
+        web: false,
+        host: "127.0.0.1".into(),
+        port: 8765,
+        no_open: false,
+    });
+
+    match command {
         Commands::Doctor => {
-            println!("droidagent   : v1.0.5 (Zero-Copy GPU mirror + AI Studio + 23-tool MCP)");
+            println!("droidagent   : v1.0.6 (Zero-Copy GPU mirror + Inspector + 23-tool MCP)");
             println!("Embedded JAR : {} bytes", adb::SERVER_JAR_BYTES.len());
             match adb::find_adb() {
                 Ok(p) => {
