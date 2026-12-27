@@ -351,6 +351,311 @@ impl ServerSession {
             .map(|s| s.success())
             .unwrap_or(false)
     }
+
+    /// Push a local video or image onto the device (default `/sdcard/DCIM/droidagent/`),
+    /// refresh its mtime so it sorts first in gallery pickers, and trigger media scanner.
+    pub fn push_media(
+        &self,
+        local_path: &Path,
+        remote_dir: &str,
+        scan: bool,
+    ) -> Result<serde_json::Value> {
+        if !local_path.is_file() {
+            return Err(anyhow!("Local file not found: {}", local_path.display()));
+        }
+        let file_name = local_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow!("Invalid UTF-8 file name"))?;
+        let clean_name: String = file_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean_dir = remote_dir.trim_end_matches('/');
+        if !clean_dir.starts_with("/sdcard/") && !clean_dir.starts_with("/storage/") {
+            return Err(anyhow!(
+                "remote_dir must be under /sdcard/ or /storage/ (got {clean_dir})"
+            ));
+        }
+        let remote_path = format!("{clean_dir}/{clean_name}");
+        let meta_len = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
+
+        let _ = Command::new(&self.adb)
+            .args(["-s", &self.serial, "shell", "mkdir", "-p", clean_dir])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let push = Command::new(&self.adb)
+            .args(["-s", &self.serial, "push"])
+            .arg(local_path)
+            .arg(&remote_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("failed to run adb push")?;
+        if !push.status.success() {
+            return Err(anyhow!(
+                "adb push failed: {}",
+                String::from_utf8_lossy(&push.stderr).trim()
+            ));
+        }
+
+        // Touch file so gallery apps (TikTok / Instagram / Photos) list it at the very top
+        let _ = Command::new(&self.adb)
+            .args(["-s", &self.serial, "shell", &format!("touch '{remote_path}'")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let mut scanned = false;
+        if scan {
+            let bc = Command::new(&self.adb)
+                .args([
+                    "-s",
+                    &self.serial,
+                    "shell",
+                    "am",
+                    "broadcast",
+                    "-a",
+                    "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                    "-d",
+                    &format!("file://{remote_path}"),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            scanned = bc.map(|s| s.success()).unwrap_or(false);
+        }
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "local_path": local_path.display().to_string(),
+            "remote_path": remote_path,
+            "bytes": meta_len,
+            "scanned": scanned,
+        }))
+    }
+
+    /// Query screen wakefulness + battery info, wake the display, and optionally keep USB awake.
+    pub fn wake_screen(&self, stay_awake: bool) -> Result<(bool, bool, Option<u32>, Option<f32>)> {
+        let state_out = Command::new(&self.adb)
+            .args([
+                "-s",
+                &self.serial,
+                "shell",
+                "dumpsys power | grep -m1 -E 'mWakefulness=|Display Power:'; dumpsys battery | grep -E 'level:|temperature:' | head -n 4",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to query device power state")?;
+        let text = String::from_utf8_lossy(&state_out.stdout);
+        let was_awake = text.contains("mWakefulness=Awake") || text.contains("state=ON");
+
+        let mut battery_pct: Option<u32> = None;
+        let mut battery_temp_c: Option<f32> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("level:") {
+                battery_pct = v.trim().parse().ok();
+            } else if let Some(v) = t.strip_prefix("temperature:") {
+                battery_temp_c = v.trim().parse::<f32>().ok().map(|raw| (raw / 10.0 * 10.0).round() / 10.0);
+            }
+        }
+
+        if !was_awake {
+            let _ = Command::new(&self.adb)
+                .args(["-s", &self.serial, "shell", "input", "keyevent", "224"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if stay_awake {
+            let _ = Command::new(&self.adb)
+                .args(["-s", &self.serial, "shell", "svc", "power", "stayon", "usb"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        let after_out = Command::new(&self.adb)
+            .args([
+                "-s",
+                &self.serial,
+                "shell",
+                "dumpsys power | grep -m1 -E 'mWakefulness=|Display Power:'",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok();
+        let awake = after_out
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.contains("mWakefulness=Awake") || s.contains("state=ON")
+            })
+            .unwrap_or(true);
+
+        Ok((was_awake, awake, battery_pct, battery_temp_c))
+    }
+
+    /// List installed Android packages (user apps by default, optionally filtered by substring).
+    pub fn list_apps(&self, query: Option<&str>, include_system: bool) -> Result<Vec<String>> {
+        let cmd = if include_system {
+            "pm list packages"
+        } else {
+            "pm list packages -3"
+        };
+        let out = Command::new(&self.adb)
+            .args(["-s", &self.serial, "shell", cmd])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to list installed apps")?;
+        let needle = query.unwrap_or("").trim().to_lowercase();
+        let mut pkgs: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("package:"))
+            .map(|s| s.trim().to_string())
+            .filter(|p| needle.is_empty() || p.to_lowercase().contains(&needle))
+            .collect();
+        pkgs.sort();
+        Ok(pkgs)
+    }
+
+    /// Read recent active notifications (useful for upload-complete, login, or OTP alerts).
+    pub fn read_notifications(
+        &self,
+        package_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let out = Command::new(&self.adb)
+            .args(["-s", &self.serial, "shell", "dumpsys", "notification", "--noredact"])
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to read notifications")?;
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_notifications_dump(&raw, package_filter, limit.clamp(1, 50)))
+    }
+}
+
+/// Extract clean structured `{package, title, text}` records from `dumpsys notification --noredact`.
+pub fn parse_notifications_dump(
+    raw: &str,
+    package_filter: Option<&str>,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let filter_l = package_filter
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    let mut cur_pkg = String::new();
+    let mut cur_title = String::new();
+    let mut cur_text = String::new();
+
+    let flush = |pkg: &mut String,
+                 title: &mut String,
+                 text: &mut String,
+                 out: &mut Vec<serde_json::Value>| {
+        if !pkg.is_empty() && (!title.is_empty() || !text.is_empty()) {
+            let match_ok = filter_l
+                .as_ref()
+                .map(|f| pkg.to_lowercase().contains(f))
+                .unwrap_or(true);
+            if match_ok {
+                out.push(serde_json::json!({
+                    "package": pkg.as_str(),
+                    "title": title.as_str(),
+                    "text": text.as_str(),
+                }));
+            }
+        }
+        pkg.clear();
+        title.clear();
+        text.clear();
+    };
+
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("NotificationRecord(") {
+            flush(&mut cur_pkg, &mut cur_title, &mut cur_text, &mut out);
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(after) = t.split("pkg=").nth(1) {
+                cur_pkg = after
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == ')' || c == ',')
+                    .to_string();
+            }
+        } else if let Some(rest) = t.strip_prefix("android.title=") {
+            cur_title = extract_notification_value(rest);
+        } else if let Some(rest) = t.strip_prefix("android.text=") {
+            cur_text = extract_notification_value(rest);
+        } else if let Some(rest) = t.strip_prefix("android.bigText=") {
+            if cur_text.is_empty() {
+                cur_text = extract_notification_value(rest);
+            }
+        }
+    }
+    if out.len() < limit {
+        flush(&mut cur_pkg, &mut cur_title, &mut cur_text, &mut out);
+    }
+    out
+}
+
+fn extract_notification_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "null" {
+        return String::new();
+    }
+    // Strip wrappers like `String (Hello world)` -> `Hello world`
+    if let Some(inner) = trimmed
+        .strip_prefix("String (")
+        .or_else(|| trimmed.strip_prefix("SpannableString ("))
+    {
+        return inner.strip_suffix(')').unwrap_or(inner).trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_notifications_with_filter_and_limit() {
+        let sample = r#"
+NotificationRecord(0x111: pkg=com.zhiliaoapp.musically user=UserHandle{0} id=1)
+    android.title=String (Video uploaded)
+    android.text=String (Your draft is ready to review)
+NotificationRecord(0x222: pkg=com.google.android.gm user=UserHandle{0} id=2)
+    android.title=SpannableString (Security alert)
+    android.text=null
+    android.bigText=String (New sign-in detected)
+"#;
+        let all = parse_notifications_dump(sample, None, 10);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["package"], "com.zhiliaoapp.musically");
+        assert_eq!(all[0]["title"], "Video uploaded");
+        assert_eq!(all[1]["text"], "New sign-in detected");
+
+        let only_tt = parse_notifications_dump(sample, Some("musically"), 10);
+        assert_eq!(only_tt.len(), 1);
+        assert_eq!(only_tt[0]["title"], "Video uploaded");
+    }
 }
 
 impl Drop for ServerSession {
