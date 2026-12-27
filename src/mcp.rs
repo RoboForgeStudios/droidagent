@@ -179,7 +179,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "android_tap",
-            "description": "Tap raw pixel coordinates (x, y). Pass expect_frame_id to guard against STALE_SCREEN.",
+            "description": "Tap raw pixel coordinates (x, y). Pass expect_frame_id to guard against STALE_SCREEN, or humanize=true for natural micro-jitter.",
             "inputSchema": {
                 "type": "object",
                 "required": ["x", "y"],
@@ -187,13 +187,42 @@ fn tools_schema() -> Value {
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "duration_ms": { "type": "integer", "default": 40 },
-                    "expect_frame_id": { "type": "integer" }
+                    "expect_frame_id": { "type": "integer" },
+                    "humanize": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "android_long_press",
+            "description": "Long-press at pixel coordinates (x, y) (default 850ms) for context menus, previews, or drag handles.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["x", "y"],
+                "properties": {
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "duration_ms": { "type": "integer", "default": 850 }
+                }
+            }
+        },
+        {
+            "name": "android_scroll",
+            "description": "ARTEMIS-style cardinal scroll (up, down, left, right) anchored away from edge-back gestures so feeds, sound pickers, and galleries never skip items.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["direction"],
+                "properties": {
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                    "distance": { "type": "number", "default": 0.45, "description": "Fraction of screen size to scroll (0.15..0.85)" },
+                    "duration_ms": { "type": "integer", "default": 550 },
+                    "times": { "type": "integer", "default": 1 },
+                    "humanize": { "type": "boolean", "default": false }
                 }
             }
         },
         {
             "name": "android_swipe",
-            "description": "Swipe from (x1, y1) to (x2, y2).",
+            "description": "Swipe from (x1, y1) to (x2, y2). Pass humanize=true for natural jitter.",
             "inputSchema": {
                 "type": "object",
                 "required": ["x1", "y1", "x2", "y2"],
@@ -203,7 +232,65 @@ fn tools_schema() -> Value {
                     "x2": { "type": "integer" },
                     "y2": { "type": "integer" },
                     "duration_ms": { "type": "integer", "default": 300 },
-                    "expect_frame_id": { "type": "integer" }
+                    "expect_frame_id": { "type": "integer" },
+                    "humanize": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "android_push_media",
+            "description": "Push a local video/image (e.g. .mp4, .png, .jpg) to the phone gallery (/sdcard/DCIM/droidagent/), refresh timestamp, and trigger Android media scanner so it appears first in TikTok/Instagram/Gallery.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Local path to video/image file on host" },
+                    "remote_dir": { "type": "string", "default": "/sdcard/DCIM/droidagent" },
+                    "scan": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "android_wake_screen",
+            "description": "Wake the device screen if asleep, report battery/thermal state, optionally enable USB stay-awake and perform a simple swipe-to-unlock gesture.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "stay_awake": { "type": "boolean", "default": false },
+                    "swipe_unlock": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "android_list_apps",
+            "description": "List installed Android app package names (user apps by default) with optional substring filter so agents never guess package IDs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "include_system": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "android_read_notifications",
+            "description": "Read recent active notifications (title/text/package) — useful for upload-complete notices, OTPs, or login/error alerts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string" },
+                    "limit": { "type": "integer", "default": 15 }
+                }
+            }
+        },
+        {
+            "name": "android_wait_for_change",
+            "description": "Wait until the screen actually transitions (frame_id advances) and optionally settles quietly — replaces blind sleep calls after uploads, navigation, or picker actions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_ms": { "type": "integer", "default": 4000 },
+                    "settle_quiet_ms": { "type": "integer", "default": 200 }
                 }
             }
         },
@@ -582,7 +669,25 @@ impl McpState {
                 let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(40) as u32;
                 let exp = args.get("expect_frame_id").and_then(|v| v.as_u64());
-                rt.tap(x, y, dur, exp, false).await?
+                let humanize = args.get("humanize").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt.tap_ex(x, y, dur, exp, false, humanize).await?
+            }
+            "android_long_press" => {
+                let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(850) as u32;
+                rt.tap_ex(x, y, dur, None, false, false).await?
+            }
+            "android_scroll" => {
+                let dir = args
+                    .get("direction")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing direction"))?;
+                let dist = args.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
+                let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(550) as u32;
+                let times = args.get("times").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let humanize = args.get("humanize").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt.scroll_direction(dir, dist, dur, times, humanize).await?
             }
             "android_swipe" => {
                 let x1 = args.get("x1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -591,7 +696,105 @@ impl McpState {
                 let y2 = args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(300) as u32;
                 let exp = args.get("expect_frame_id").and_then(|v| v.as_u64());
-                rt.swipe(x1, y1, x2, y2, dur, exp, false).await?
+                let humanize = args.get("humanize").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt.swipe_ex(x1, y1, x2, y2, dur, exp, false, humanize).await?
+            }
+            "android_push_media" => {
+                let local = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing path"))?;
+                let remote_dir = args
+                    .get("remote_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/sdcard/DCIM/droidagent")
+                    .to_string();
+                let scan = args.get("scan").and_then(|v| v.as_bool()).unwrap_or(true);
+                let local_pb = PathBuf::from(local);
+                let rt_c = rt.clone();
+                tokio::task::spawn_blocking(move || {
+                    rt_c.session.push_media(&local_pb, &remote_dir, scan)
+                })
+                .await??
+            }
+            "android_wake_screen" => {
+                let stay_awake = args.get("stay_awake").and_then(|v| v.as_bool()).unwrap_or(false);
+                let swipe_unlock = args
+                    .get("swipe_unlock")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rt_c = rt.clone();
+                let (was_awake, awake, battery_pct, battery_temp_c) =
+                    tokio::task::spawn_blocking(move || rt_c.session.wake_screen(stay_awake))
+                        .await??;
+                if swipe_unlock {
+                    let meta = rt.video.meta();
+                    let w = meta.device_width.max(rt.session.width) as i32;
+                    let h = meta.device_height.max(rt.session.height) as i32;
+                    let _ = rt
+                        .swipe_ex(w / 2, h * 82 / 100, w / 2, h * 25 / 100, 320, None, false, false)
+                        .await;
+                }
+                json!({
+                    "ok": true,
+                    "was_awake": was_awake,
+                    "awake": awake,
+                    "stay_awake": stay_awake,
+                    "battery_pct": battery_pct,
+                    "battery_temp_c": battery_temp_c
+                })
+            }
+            "android_list_apps" => {
+                let query = args.get("query").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let include_system = args
+                    .get("include_system")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rt_c = rt.clone();
+                let pkgs = tokio::task::spawn_blocking(move || {
+                    rt_c.session.list_apps(query.as_deref(), include_system)
+                })
+                .await??;
+                json!({ "ok": true, "count": pkgs.len(), "packages": pkgs })
+            }
+            "android_read_notifications" => {
+                let pkg = args.get("package").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15) as usize;
+                let rt_c = rt.clone();
+                let items = tokio::task::spawn_blocking(move || {
+                    rt_c.session.read_notifications(pkg.as_deref(), limit)
+                })
+                .await??;
+                json!({ "ok": true, "count": items.len(), "notifications": items })
+            }
+            "android_wait_for_change" => {
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(4000);
+                let settle_ms = args
+                    .get("settle_quiet_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200);
+                let start_fid = rt.video.meta().frame_id;
+                let t0 = Instant::now();
+                let deadline = t0 + Duration::from_millis(timeout_ms.clamp(200, 15_000));
+                let mut changed = false;
+                while Instant::now() < deadline {
+                    if rt.video.meta().frame_id > start_fid {
+                        changed = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                if settle_ms > 0 {
+                    let _ = rt.video.wait_stable(settle_ms, 1200).await;
+                }
+                let end_fid = rt.video.meta().frame_id;
+                json!({
+                    "ok": true,
+                    "changed": changed,
+                    "old_frame_id": start_fid,
+                    "new_frame_id": end_fid,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64
+                })
             }
             "android_type" => {
                 let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");

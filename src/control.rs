@@ -264,21 +264,45 @@ impl AgentRuntime {
         expect_frame_id: Option<u64>,
         from_human: bool,
     ) -> Result<Value> {
+        self.tap_ex(x, y, duration_ms, expect_frame_id, from_human, false)
+            .await
+    }
+
+    pub async fn tap_ex(
+        &self,
+        x: i32,
+        y: i32,
+        duration_ms: u32,
+        expect_frame_id: Option<u64>,
+        from_human: bool,
+        humanize: bool,
+    ) -> Result<Value> {
         self.guard_input(from_human)?;
+        let before_fid = self.video.meta().frame_id;
         if let Some(exp) = expect_frame_id {
-            let cur = self.video.meta().frame_id;
-            if cur != exp {
+            if before_fid != exp {
                 return Err(anyhow!(
-                    "STALE_SCREEN: expected_frame_id={exp}, current_frame_id={cur}"
+                    "STALE_SCREEN: expected_frame_id={exp}, current_frame_id={before_fid}"
                 ));
             }
         }
-        let resp = self
-            .rpc("input.tap", json!({ "x": x, "y": y, "duration_ms": duration_ms }))
+        let (tx, ty, tdur) = if humanize {
+            let (jx, jy, jd) = human_jitter(x, y, duration_ms);
+            (jx, jy, jd)
+        } else {
+            (x, y, duration_ms)
+        };
+        let mut resp = self
+            .rpc("input.tap", json!({ "x": tx, "y": ty, "duration_ms": tdur }))
             .await?;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("x".into(), json!(tx));
+            obj.insert("y".into(), json!(ty));
+            obj.insert("frame_id_before".into(), json!(before_fid));
+        }
         self.emit(
             "tap",
-            json!({ "x": x, "y": y, "source": if from_human { "human" } else { "agent" } }),
+            json!({ "x": tx, "y": ty, "source": if from_human { "human" } else { "agent" } }),
         );
         Ok(resp)
     }
@@ -293,29 +317,120 @@ impl AgentRuntime {
         expect_frame_id: Option<u64>,
         from_human: bool,
     ) -> Result<Value> {
+        self.swipe_ex(x1, y1, x2, y2, duration_ms, expect_frame_id, from_human, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn swipe_ex(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+        expect_frame_id: Option<u64>,
+        from_human: bool,
+        humanize: bool,
+    ) -> Result<Value> {
         self.guard_input(from_human)?;
+        let before_fid = self.video.meta().frame_id;
         if let Some(exp) = expect_frame_id {
-            let cur = self.video.meta().frame_id;
-            if cur != exp {
+            if before_fid != exp {
                 return Err(anyhow!(
-                    "STALE_SCREEN: expected_frame_id={exp}, current_frame_id={cur}"
+                    "STALE_SCREEN: expected_frame_id={exp}, current_frame_id={before_fid}"
                 ));
             }
         }
-        let resp = self
+        let (sx1, sy1, sx2, sy2, sdur) = if humanize {
+            let (ax, ay, ad) = human_jitter(x1, y1, duration_ms);
+            let (bx, by, _) = human_jitter(x2, y2, duration_ms);
+            (ax, ay, bx, by, ad)
+        } else {
+            (x1, y1, x2, y2, duration_ms)
+        };
+        let mut resp = self
             .rpc(
                 "input.swipe",
-                json!({ "x1": x1, "y1": y1, "x2": x2, "y2": y2, "duration_ms": duration_ms }),
+                json!({ "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2, "duration_ms": sdur }),
             )
             .await?;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("frame_id_before".into(), json!(before_fid));
+        }
         self.emit(
             "swipe",
             json!({
-                "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2,
                 "source": if from_human { "human" } else { "agent" }
             }),
         );
         Ok(resp)
+    }
+
+    /// ARTEMIS-style cardinal scroll (`up` / `down` / `left` / `right`).
+    /// Anchors vertical scrolls at 60% screen width to avoid Android edge-back gestures and sidebars.
+    pub async fn scroll_direction(
+        &self,
+        direction: &str,
+        distance: f32,
+        duration_ms: u32,
+        times: u32,
+        humanize: bool,
+    ) -> Result<Value> {
+        self.guard_input(false)?;
+        let meta = self.video.meta();
+        let w = meta.device_width.max(self.session.width).max(1) as f32;
+        let h = meta.device_height.max(self.session.height).max(1) as f32;
+        let d = distance.clamp(0.15, 0.85);
+        let half = d * 0.5;
+        let mid_x = (w * 0.60).round() as i32;
+        let mid_y = (h * 0.50).round() as i32;
+        let (x1, y1, x2, y2) = match direction.trim().to_lowercase().as_str() {
+            // Swipe finger up -> scroll content down
+            "up" => (
+                mid_x,
+                (h * (0.50 + half)).round() as i32,
+                mid_x,
+                (h * (0.50 - half)).round() as i32,
+            ),
+            // Swipe finger down -> scroll content up
+            "down" => (
+                mid_x,
+                (h * (0.50 - half)).round() as i32,
+                mid_x,
+                (h * (0.50 + half)).round() as i32,
+            ),
+            "left" => (
+                (w * (0.50 + half * 0.8)).round() as i32,
+                mid_y,
+                (w * (0.50 - half * 0.8)).round() as i32,
+                mid_y,
+            ),
+            "right" => (
+                (w * (0.50 - half * 0.8)).round() as i32,
+                mid_y,
+                (w * (0.50 + half * 0.8)).round() as i32,
+                mid_y,
+            ),
+            other => return Err(anyhow!("Invalid scroll direction '{other}' (expected up/down/left/right)")),
+        };
+        let count = times.clamp(1, 10);
+        for i in 0..count {
+            self.swipe_ex(x1, y1, x2, y2, duration_ms, None, false, humanize)
+                .await?;
+            if i + 1 < count {
+                tokio::time::sleep(Duration::from_millis(if humanize { 320 } else { 220 })).await;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "direction": direction,
+            "times": count,
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "frame_id": self.video.meta().frame_id
+        }))
     }
 
     pub async fn press_key(&self, key: &Value, from_human: bool) -> Result<Value> {
@@ -562,4 +677,17 @@ impl AgentRuntime {
 
         Ok((report, ui_tree))
     }
+}
+
+/// Deterministic-free micro-jitter (offset ±4px, duration ±20%) for human-like input pacing.
+pub fn human_jitter(x: i32, y: i32, duration_ms: u32) -> (i32, i32, u32) {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let dx = ((seed % 9) as i32) - 4;
+    let dy = (((seed >> 4) % 9) as i32) - 4;
+    let d_pct = (((seed >> 8) % 35) as i32) - 10; // -10%..+24%
+    let dur = ((duration_ms as i32) * (100 + d_pct) / 100).max(25) as u32;
+    ((x + dx).max(0), (y + dy).max(0), dur)
 }
