@@ -256,6 +256,7 @@ impl AgentRuntime {
         Ok(tree)
     }
 
+    #[allow(dead_code)]
     pub async fn tap(
         &self,
         x: i32,
@@ -307,6 +308,7 @@ impl AgentRuntime {
         Ok(resp)
     }
 
+    #[allow(dead_code)]
     pub async fn swipe(
         &self,
         x1: i32,
