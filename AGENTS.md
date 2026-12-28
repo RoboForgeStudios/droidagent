@@ -1,13 +1,13 @@
-# AGENTS.md — AI Coding Agent Guide for `droidagent`
+# AGENTS.md: AI Coding Agent Guide for `droidagent`
 
-Read this file first when modifying or extending `droidagent`. For complete wire protocols, threading diagrams, and step-by-step extension cookbooks, read **[HANDOFF.md](HANDOFF.md)**.
+Read this file first when modifying or extending `droidagent`. For complete user/tool reference, read **[docs/FEATURES.md](docs/FEATURES.md)**. For wire protocols, threading diagrams, and extension cookbooks, read **[HANDOFF.md](HANDOFF.md)**.
 
 ---
 
 ## Project Snapshot
 
-- **What:** Single-binary (`~9.2 MB`), zero-external-DLL native GPU Android mirror, floating Phone Silhouette, AI Studio, and 23-tool stdio MCP server.
-- **Stack:** Rust (`eframe`/`glow` OpenGL 3.3, `tokio` 2-worker runtime, Windows D3D11 Media Foundation + `WGL_NV_DX_interop2`, cross-platform `openh264 0.9`, `axum` optional web mode) + embedded `23.8 KB` Java/DEX on-device server (`assets/droidagent-server.jar`).
+- **What:** Standalone native Rust executable (`~9.2 MB`), zero-external-DLL GPU Android mirror, floating Phone Silhouette, engineering Inspector, and 32-tool stdio MCP server (`v1.2.1`).
+- **Stack:** Rust (`eframe`/`glow` OpenGL 3.3, `tokio` 2-worker runtime, Windows D3D11 Media Foundation + `WGL_NV_DX_interop2`, cross-platform `openh264 0.9`, `axum` optional web mode) + embedded `26 KB` Java/DEX on-device server (`assets/droidagent-server.jar`).
 - **Targets:** Windows x64, macOS arm64/x64, Linux x64 (X11 & Wayland).
 
 ## Build & Verify Commands
@@ -36,11 +36,11 @@ DROIDAGENT_SW_DECODE=1 ./target/release/droidagent mirror
 - `src/video.rs` — Binary H.264 demuxer, 30s RAM ring buffer, decode thread (backlog drop-to-keyframe), JPEG/Grid/Motion 2×2.
 - `src/decoder/` — `H264Decoder` trait (`mod.rs`), Windows D3D11 NVDEC (`mf_win.rs` + `d3d11_share.rs`), cross-platform fallback (`openh264_sw.rs`).
 - `src/yuv_gl.rs` — OpenGL 3.3 shader (`u_mode`: `0`=I420, `1`=NV12, `2`=Zero-copy VRAM via `WGL_NV_DX_interop2`) + SDF rounded OLED corners.
-- `src/native_mirror.rs` — Transparent frameless window, smoked-glass toolbar, Phone Silhouette, 3-tab Studio (`Vitals`, `Inspect`, `Live`).
-- `src/diagnostics.rs` — Batched `adb shell` telemetry (`gfxinfo`, `meminfo`, thermal, PID `logcat`), `AppMode` detection, UX & WCAG contrast auditor.
-- `src/mcp.rs` — 23-tool stdio JSON-RPC 2.0 MCP server.
-- `src/policy.rs` — Package allow/deny/confirm wildcards + sliding-window RPM rate limiter.
-- `server/src/dev/droidagent/*.java` — On-device `MediaCodec` H.264 streamer, warm `UiAutomation`, `InputManagerGlobal` injector.
+- `src/native_mirror.rs` - Transparent frameless window, floating toolbar, Phone Silhouette, 3-tab Inspector (`Vitals`, `Audit`, `Logs`), Drag-and-Drop media overlay/progress toast, and `Clip` UTF-8 clipboard button.
+- `src/diagnostics.rs` - Batched `adb shell` telemetry (`gfxinfo`, `meminfo`, thermal, PID `logcat`), `AppMode` detection (incl. R8 Compose), UX & WCAG contrast auditor.
+- `src/mcp.rs` - 32-tool stdio JSON-RPC 2.0 MCP server with auto-reconnect.
+- `src/policy.rs` - Package allow/deny/confirm wildcards + sliding-window RPM rate limiter.
+- `server/src/dev/droidagent/*.java` - On-device `MediaCodec` H.264 streamer, warm Z-order `UiAutomation`, `InputManagerGlobal` injector, and `IClipboard` UTF-8 setter.
 
 ## Non-Negotiable Invariants (DO NOT BREAK)
 

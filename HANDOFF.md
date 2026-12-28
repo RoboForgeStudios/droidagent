@@ -1,18 +1,18 @@
-# `droidagent` — Technical Handoff & Architecture Guide
+# `droidagent`: Technical Handoff & Architecture Guide
 
 > **Audience:** AI coding agents (Claude Code, Codex, Cursor, Antigravity) and engineers forking, auditing, or extending `droidagent`.
-> **Version:** `1.0.0` · **License:** Apache-2.0 · **Repository:** `RoboForgeStudios/droidagent`
-> **Quick agent guardrails:** See [AGENTS.md](AGENTS.md) for the condensed checklist before editing code.
+> **Version:** `1.2.1` · **License:** Apache-2.0 · **Repository:** `RoboForgeStudios/droidagent`
+> **User & tool reference:** See [docs/FEATURES.md](docs/FEATURES.md). **Quick agent guardrails:** See [AGENTS.md](AGENTS.md).
 
 ---
 
 ## 1. Product Vision & Core Architectural Pillars
 
-`droidagent` is a **single standalone native Rust executable (`~9.2 MB`)** that turns any connected Android device or emulator (USB or Wi-Fi ADB, **zero root, zero helper APK**) into:
+`droidagent` is a **standalone native Rust executable (`~9.2 MB`)** that turns any connected Android device or emulator (USB or Wi-Fi ADB, **zero root, zero helper APK**) into:
 
-1. **A zero-copy hardware GPU desktop mirror** with a floating per-pixel transparent **Phone Silhouette** and smoked-glass Simulator toolbar (`~2.6%` CPU on live `1080×2340` video, `~0.48%` idle).
-2. **A live AI Studio (`Tab`)** giving developers and LLMs real-time performance telemetry (`gfxinfo`, `meminfo`, thermal), PID-filtered `logcat`, deterministic UX/WCAG auditing, UI X-Ray, Game Coordinate Grid, 1-click Markdown Review Packets, and 2×2 Motion Storyboards.
-3. **A native 23-tool stdio MCP server (`droidagent mcp`)** for AI coding assistants—replacing slow ~3.4s `adb screencap` + `uiautomator dump` loops with ~4.5 ms warm UI trees, ~10 ms inline JPEGs from live H.264, and 1-call `android_diagnose`.
+1. **A zero-copy hardware GPU desktop mirror** with a floating per-pixel transparent **Phone Silhouette**, taskbar-pinnable no-arg launch with embedded PE icon, and Drag-and-Drop media transfer (`~2.6%` CPU on live `1080x2340` video, `~0.48%` idle).
+2. **An engineering Inspector (`Tab`)** giving developers and LLMs real-time performance telemetry (`gfxinfo`, `meminfo`, thermal), PID-filtered `logcat`, deterministic Z-order UX/WCAG auditing, UI Bounds, Game Coord Grid, `Copy Report`, `Capture 2x2`, and a UTF-8 `Clip` clipboard dock.
+3. **A native 32-tool stdio MCP server (`droidagent mcp`)** for AI coding assistants, replacing slow ~3.4s `adb screencap` + `uiautomator dump` loops with ~4.5 ms warm UI trees, ~10-18 ms inline JPEGs from live H.264, `android_diagnose`, and `android_send_post`.
 
 ### Non-Negotiable Design Constraints
 
@@ -20,8 +20,8 @@ Preserve these invariants across all forks and PRs:
 
 | Pillar | Constraint | Why |
 |---|---|---|
-| **Zero external DLLs** | Never depend on FFmpeg, SDL2, Python, or Node at runtime. | Users download **one binary** and run it immediately; only `adb` is external. |
-| **Embedded on-device server** | `assets/droidagent-server.jar` (`~23.8 KB` DEX) is compiled into the binary via `include_bytes!`. | Zero helper APK installation, zero version mismatch between host and device. |
+| **Zero external DLLs** | Never depend on FFmpeg, SDL2, Python, or Node at runtime. | Only `adb` is external. |
+| **Embedded on-device server** | `assets/droidagent-server.jar` (`~26 KB` DEX) is compiled into the binary via `include_bytes!`. | Zero helper APK installation, zero version mismatch between host and device. |
 | **Zero-copy GPU hot path** | Normal mirroring must NEVER read decoded frames back to CPU RAM on supported GPUs. | Keeps CPU below `scrcpy` (`~2.6%` active / `0.48%` idle). Readback runs **only** on demand (`Ctrl+S`, MCP capture, Motion 2×2). |
 | **Event-driven UI idle** | Never call `ctx.request_repaint()` unconditionally in `eframe::App::update`. | Repaint only on new video frames (`repaint_cb`), user interaction, or timed Studio polls. |
 | **Cross-platform parity** | Windows, macOS (arm64/x64), and Linux (X11/Wayland) must compile cleanly from one codebase. | Hardware decoders are behind `#[cfg(...)]` implementing `H264Decoder`; `OpenH264` is the universal fallback. |
@@ -54,12 +54,12 @@ Preserve these invariants across all forks and PRs:
 | File | Responsibility |
 |---|---|
 | `server/build.py` | 1-command cross-platform builder (`javac --release 11` + Android SDK `d8 --min-api 26`, no Gradle, ~2s) outputting `assets/droidagent-server.jar`. |
-| `server/src/dev/droidagent/Main.java` | `app_process` entrypoint: launches `VideoStreamer` thread, binds control `LocalServerSocket`, prints `DROIDAGENT_READY`, dispatches all 15 NDJSON RPC commands. |
+| `server/src/dev/droidagent/Main.java` | `app_process` entrypoint: launches `VideoStreamer` thread, binds control `LocalServerSocket`, prints `DROIDAGENT_READY`, dispatches all 16 NDJSON RPC commands. |
 | `server/src/dev/droidagent/VideoStreamer.java` | Hardware `MediaCodec` (`video/avc`, `AVCProfileMain`, `AVCLevel51`, 0 B-frames, low-latency) fed directly by `VirtualDisplay` input `Surface`; monitors rotation via `DisplayListener` and auto-restarts encoder on orientation changes. |
 | `server/src/dev/droidagent/DisplayUtil.java` | Reflection wrappers for Android `DisplayManagerGlobal` / `SurfaceControl` across API 26–36+ to inspect display metrics, register rotation callbacks, and create zero-copy mirror `VirtualDisplay` surfaces. |
 | `server/src/dev/droidagent/UiEngine.java` | Keeps a single warm `UiAutomation` instance alive (with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`), isolates windows per `displayId` via `getWindowsOnAllDisplays()`, dumps compact node tuples (~4.5 ms), runs semantic lookup/tap/setText, and detects EN/RU permission dialogs. |
 | `server/src/dev/droidagent/InputEngine.java` | Reflection wrapper over `InputManagerGlobal` / `InputManager.injectInputEvent` for 60 FPS `MotionEvent` touch/scroll/swipe and `KeyEvent` injection bound to `displayId`. |
-| `server/src/dev/droidagent/JsonUtil.java` | Zero-dependency compact JSON parser & serializer (keeps `classes.dex` tiny at `~23.8 KB`). |
+| `server/src/dev/droidagent/JsonUtil.java` | Zero-dependency compact JSON parser & serializer (keeps `classes.dex` tiny at `~26 KB`). |
 
 ### Assets, UI, Examples & CI
 
@@ -152,7 +152,7 @@ Line-delimited UTF-8 JSON (`\n` terminated) over `localabstract:da_c_<tag>`:
 - **Response:** `{"id": 1, "ok": true, ...}\n` or `{"id": 1, "ok": false, "error": "CODE", ...}\n`
 - **Fire-and-Forget Mode:** For `input.touch` and `input.scroll`, omitting `"id"` tells `Main.java` to skip sending a JSON reply—enabling zero-roundtrip 60 FPS mouse drag and wheel scrolling (`AgentRuntime::touch_live` / `scroll_live`).
 
-#### All 15 On-Device RPC Commands (`Main.java`)
+#### All 16 On-Device RPC Commands (`Main.java`)
 
 | Command | Key Request Fields | Behavior / Response |
 |---|---|---|
@@ -170,6 +170,7 @@ Line-delimited UTF-8 JSON (`\n` terminated) over `localabstract:da_c_<tag>`:
 | `input.swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` | Interpolated multi-step swipe with `ts_ns` ACK. |
 | `input.key` | `keycode`, `meta_state` | Down+up `KeyEvent` injection. |
 | `input.text` | `text`, `clear` | If `clear=true`, attempts `replaceFocusedText` first; otherwise injects text. |
+| `clipboard.set` | `text`, `paste` | Sets arbitrary UTF-8 text on the Android clipboard via `IClipboard` reflection (API 26-37+), optionally sending `KEYCODE_PASTE`. |
 | `input.replace_text` | `text` | Replaces focused editable text via `ACTION_SET_TEXT` with fallback. |
 
 #### Compact UI Tree Schema (`ui.dump`)
@@ -204,16 +205,17 @@ To minimize JSON tokens for LLMs and parsing overhead, every node in `ui_tree.no
 | `GET /api/clip.h264` | Download last 30s raw Annex-B H.264 clip from RAM ring buffer. |
 | `GET /api/frame.jpg` | On-demand JPEG frame snapshot. |
 
-### 4.5 Native MCP Server (`droidagent mcp` — `src/mcp.rs`)
+### 4.5 Native MCP Server (`droidagent mcp`: `src/mcp.rs`)
 
 - **Transport:** JSON-RPC 2.0 over stdin/stdout (newline-delimited JSON), protocol version `2024-11-05`.
-- **Lazy Connection:** `android_list_devices` works without starting the device server; all other tools call `McpState::ensure_runtime()` on first use and keep the session hot across subsequent tool calls.
-- **All 23 Tools:**
-  - **Diagnostics & Game/App Review (6):** `android_diagnose`, `android_motion_storyboard`, `android_perf_vitals`, `android_logcat`, `android_ux_audit`, `android_compose_audit`
-  - **Perception & Evidence (3):** `android_observe`, `android_assert_state`, `android_save_clip`
+- **Lazy Connection & Auto-Reconnect:** `android_list_devices` works without starting the device server; all other tools call `McpState::ensure_runtime()` on first use and keep the session hot. If the control socket drops (`os error 10053`/`10054`/`BrokenPipe`/EOF), `dispatch_with_reconnect()` drops the dead runtime, reconnects, and retries once.
+- **All 32 Tools (full parameter table in [docs/FEATURES.md](docs/FEATURES.md)):**
+  - **Diagnostics & Review (6):** `android_diagnose`, `android_motion_storyboard`, `android_perf_vitals`, `android_logcat`, `android_ux_audit`, `android_compose_audit`
+  - **Perception & Evidence (4):** `android_observe`, `android_assert_state`, `android_wait_for_change`, `android_save_clip`
   - **Semantic Actions (4):** `android_tap_element`, `android_type_into`, `android_wait_for`, `android_handle_dialog`
-  - **Raw Input & Apps (5):** `android_tap` *(supports `expect_frame_id`)*, `android_swipe` *(supports `expect_frame_id`)*, `android_type`, `android_key`, `android_launch_app`
-  - **Session & Guardrails (5):** `android_open_mirror`, `android_pause`, `android_resume`, `android_device_info`, `android_list_devices`
+  - **Direct Input & Scrolling (6):** `android_tap` *(supports `expect_frame_id`, `humanize`)*, `android_long_press`, `android_scroll`, `android_swipe` *(supports `expect_frame_id`, `humanize`)*, `android_type`, `android_key`
+  - **Media, Clipboard & Control (6):** `android_send_post`, `android_push_media`, `android_set_clipboard`, `android_wake_screen`, `android_list_apps`, `android_read_notifications`
+  - **Apps, Mirror & Guardrails (6):** `android_launch_app` *(supports `wait_ready_ms`)*, `android_open_mirror`, `android_pause`, `android_resume`, `android_device_info`, `android_list_devices`
 
 ### 4.6 Environment Variables & Policy Configuration
 
