@@ -123,6 +123,17 @@ struct GhostMark {
     created: Instant,
 }
 
+#[derive(Clone)]
+struct UploadStatus {
+    file_name: String,
+    total_mb: f64,
+    progress: f32,
+    stage: String,
+    done: bool,
+    error: bool,
+    finished_at: Option<Instant>,
+}
+
 #[cfg(windows)]
 fn get_primary_work_area_logical() -> Option<(f32, f32, f32, f32)> {
     #[repr(C)]
@@ -288,6 +299,7 @@ struct NativeMirrorApp {
     highlighted_issue: Option<UxIssue>,
 
     toast_msg: Arc<Mutex<Option<(String, Instant)>>>,
+    upload_state: Arc<Mutex<Option<UploadStatus>>>,
     ui_nodes: Arc<Mutex<(String, Option<String>, Vec<ParsedNode>)>>,
     hovered_node: Option<ParsedNode>,
     pinned_node: Option<ParsedNode>,
@@ -332,6 +344,7 @@ impl NativeMirrorApp {
             last_diag_poll: Instant::now() - Duration::from_secs(10),
             highlighted_issue: None,
             toast_msg: Arc::new(Mutex::new(None)),
+            upload_state: Arc::new(Mutex::new(None)),
             ui_nodes: Arc::new(Mutex::new((String::new(), None, Vec::new()))),
             hovered_node: None,
             pinned_node: None,
@@ -1960,6 +1973,20 @@ impl eframe::App for NativeMirrorApp {
         let paused = self.rt.is_paused();
 
         // Drag-and-drop local videos/images straight onto the phone window -> Gallery (/sdcard/DCIM/droidagent/)
+        let hovered_files: Vec<String> = ctx.input(|i| {
+            i.raw
+                .hovered_files
+                .iter()
+                .map(|f| {
+                    f.path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("media file")
+                        .to_string()
+                })
+                .collect()
+        });
         let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1974,24 +2001,82 @@ impl eframe::App for NativeMirrorApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("file")
                     .to_string();
+                let total_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64
+                    / (1024.0 * 1024.0);
                 let rt = self.rt.clone();
-                let toast = self.toast_msg.clone();
+                let up_store = self.upload_state.clone();
                 let c = ctx.clone();
-                self.show_toast(format!("Sending {name}..."));
+
+                *up_store.lock().unwrap() = Some(UploadStatus {
+                    file_name: name.clone(),
+                    total_mb,
+                    progress: 0.04,
+                    stage: "Starting upload...".into(),
+                    done: false,
+                    error: false,
+                    finished_at: None,
+                });
+
                 self.tokio.spawn(async move {
-                    let msg = match tokio::task::spawn_blocking(move || {
-                        rt.session.push_media(&path, "/sdcard/DCIM/droidagent", true)
+                    let up_cb = up_store.clone();
+                    let ctx_cb = c.clone();
+                    let name_cb = name.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        rt.session.push_media_with_progress(
+                            &path,
+                            "/sdcard/DCIM/droidagent",
+                            true,
+                            move |frac, stage| {
+                                *up_cb.lock().unwrap() = Some(UploadStatus {
+                                    file_name: name_cb.clone(),
+                                    total_mb,
+                                    progress: frac,
+                                    stage: stage.to_string(),
+                                    done: false,
+                                    error: false,
+                                    finished_at: None,
+                                });
+                                ctx_cb.request_repaint();
+                            },
+                        )
                     })
-                    .await
-                    {
-                        Ok(Ok(v)) => {
-                            let mb = v.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
-                            format!("Saved to Gallery: {name} ({mb:.1} MB)")
+                    .await;
+
+                    match res {
+                        Ok(Ok(_)) => {
+                            *up_store.lock().unwrap() = Some(UploadStatus {
+                                file_name: name,
+                                total_mb,
+                                progress: 1.0,
+                                stage: "Saved to Gallery (/DCIM/droidagent)".into(),
+                                done: true,
+                                error: false,
+                                finished_at: Some(Instant::now() + Duration::from_millis(3000)),
+                            });
                         }
-                        Ok(Err(e)) => format!("Push failed: {e}"),
-                        Err(e) => format!("Push task error: {e}"),
-                    };
-                    *toast.lock().unwrap() = Some((msg, Instant::now() + Duration::from_millis(2800)));
+                        Ok(Err(e)) => {
+                            *up_store.lock().unwrap() = Some(UploadStatus {
+                                file_name: name,
+                                total_mb,
+                                progress: 1.0,
+                                stage: format!("Upload failed: {e}"),
+                                done: true,
+                                error: true,
+                                finished_at: Some(Instant::now() + Duration::from_millis(3600)),
+                            });
+                        }
+                        Err(e) => {
+                            *up_store.lock().unwrap() = Some(UploadStatus {
+                                file_name: name,
+                                total_mb,
+                                progress: 1.0,
+                                stage: format!("Upload error: {e}"),
+                                done: true,
+                                error: true,
+                                finished_at: Some(Instant::now() + Duration::from_millis(3600)),
+                            });
+                        }
+                    }
                     c.request_repaint();
                 });
             }
@@ -2811,10 +2896,186 @@ impl eframe::App for NativeMirrorApp {
                     }
                 }
 
-                // Bottom Toast Pill
+                // Phase 1: Blue YouTube-style Drag-and-Drop Overlay while hovering a file over the phone!
+                if !hovered_files.is_empty() {
+                    let rad_u8 = screen_radius.round().clamp(0.0, 36.0) as u8;
+                    let p = ui.painter();
+                    // Translucent deep-blue scrim over phone screen
+                    p.rect_filled(
+                        vid_rect,
+                        CornerRadius::same(rad_u8),
+                        Color32::from_rgba_unmultiplied(11, 22, 42, 218),
+                    );
+                    // Inner blue drop-zone card
+                    let drop_box = vid_rect.shrink2(Vec2::new(18.0, 28.0));
+                    let blue_accent = Color32::from_rgb(76, 154, 240);
+                    p.rect_filled(
+                        drop_box,
+                        CornerRadius::same(14),
+                        Color32::from_rgba_unmultiplied(37, 99, 235, 34),
+                    );
+                    p.rect_stroke(
+                        drop_box,
+                        CornerRadius::same(14),
+                        Stroke::new(1.8_f32, blue_accent),
+                        StrokeKind::Inside,
+                    );
+
+                    // Vector upload-arrow icon inside soft blue circle
+                    let c = Pos2::new(drop_box.center().x, drop_box.center().y - 34.0);
+                    p.circle_filled(c, 26.0, Color32::from_rgba_unmultiplied(59, 130, 246, 48));
+                    p.circle_stroke(c, 26.0, Stroke::new(1.4_f32, blue_accent));
+                    // Arrow shaft & head
+                    p.line_segment(
+                        [Pos2::new(c.x, c.y + 8.0), Pos2::new(c.x, c.y - 10.0)],
+                        Stroke::new(2.2_f32, Color32::from_rgb(219, 234, 254)),
+                    );
+                    p.line_segment(
+                        [Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x - 7.0, c.y - 3.0)],
+                        Stroke::new(2.2_f32, Color32::from_rgb(219, 234, 254)),
+                    );
+                    p.line_segment(
+                        [Pos2::new(c.x, c.y - 10.0), Pos2::new(c.x + 7.0, c.y - 3.0)],
+                        Stroke::new(2.2_f32, Color32::from_rgb(219, 234, 254)),
+                    );
+                    // Tray base
+                    p.line_segment(
+                        [Pos2::new(c.x - 10.0, c.y + 11.5), Pos2::new(c.x + 10.0, c.y + 11.5)],
+                        Stroke::new(2.0_f32, blue_accent),
+                    );
+
+                    p.text(
+                        Pos2::new(drop_box.center().x, c.y + 44.0),
+                        Align2::CENTER_CENTER,
+                        "Drop to send to phone",
+                        FontId::proportional(15.0),
+                        Color32::from_rgb(239, 246, 255),
+                    );
+                    p.text(
+                        Pos2::new(drop_box.center().x, c.y + 66.0),
+                        Align2::CENTER_CENTER,
+                        "Saves directly to Gallery (/DCIM/droidagent)",
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(147, 197, 253),
+                    );
+
+                    let preview_lbl = if hovered_files.len() == 1 {
+                        hovered_files[0].clone()
+                    } else {
+                        format!("{} files selected", hovered_files.len())
+                    };
+                    let trimmed: String = preview_lbl.chars().take(30).collect();
+                    let g = p.layout_no_wrap(
+                        trimmed,
+                        FontId::monospace(10.5),
+                        Color32::from_rgb(191, 219, 254),
+                    );
+                    let chip = Rect::from_center_size(
+                        Pos2::new(drop_box.center().x, c.y + 96.0),
+                        g.size() + Vec2::new(18.0, 10.0),
+                    );
+                    p.rect_filled(chip, CornerRadius::same(6), Color32::from_rgba_unmultiplied(15, 23, 42, 210));
+                    p.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 120)), StrokeKind::Inside);
+                    p.galley(chip.center() - g.size() * 0.5, g, Color32::WHITE);
+                }
+
+                // Phase 2: Live Upload Progress & Completion Toast Card (YouTube-style progress bar!)
+                let upload_now = self.upload_state.lock().unwrap().clone();
+                let mut showing_upload = false;
+                if let Some(st) = upload_now {
+                    let expired = st
+                        .finished_at
+                        .map(|t| Instant::now() >= t)
+                        .unwrap_or(false);
+                    if expired {
+                        *self.upload_state.lock().unwrap() = None;
+                    } else {
+                        showing_upload = true;
+                        ctx.request_repaint_after(Duration::from_millis(80));
+                        let card_w = (vid_rect.width() - 24.0).clamp(210.0, 300.0);
+                        let card_h = 56.0_f32;
+                        let card_r = Rect::from_center_size(
+                            Pos2::new(vid_rect.center().x, vid_rect.bottom() - 44.0),
+                            Vec2::new(card_w, card_h),
+                        );
+                        let accent = if st.error {
+                            ACCENT_ROSE
+                        } else if st.done {
+                            ACCENT_EMERALD
+                        } else {
+                            Color32::from_rgb(76, 154, 240)
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(
+                            card_r,
+                            CornerRadius::same(10),
+                            Color32::from_rgba_unmultiplied(16, 18, 22, 246),
+                        );
+                        p.rect_stroke(
+                            card_r,
+                            CornerRadius::same(10),
+                            Stroke::new(1.0_f32, accent),
+                            StrokeKind::Inside,
+                        );
+
+                        // Top row: filename + size on left, percentage / Done on right
+                        let short_name: String = if st.file_name.chars().count() > 22 {
+                            format!("{}...", st.file_name.chars().take(19).collect::<String>())
+                        } else {
+                            st.file_name.clone()
+                        };
+                        let title_txt = if st.total_mb >= 0.05 {
+                            format!("{short_name} · {:.1} MB", st.total_mb)
+                        } else {
+                            short_name
+                        };
+                        let pct_txt = if st.error {
+                            "ERR".to_string()
+                        } else if st.done {
+                            "100%".to_string()
+                        } else {
+                            format!("{:.0}%", (st.progress * 100.0).clamp(0.0, 99.0))
+                        };
+                        p.text(
+                            Pos2::new(card_r.left() + 11.0, card_r.top() + 10.0),
+                            Align2::LEFT_TOP,
+                            title_txt,
+                            FontId::proportional(11.0),
+                            TXT_PRIMARY,
+                        );
+                        p.text(
+                            Pos2::new(card_r.right() - 11.0, card_r.top() + 10.0),
+                            Align2::RIGHT_TOP,
+                            pct_txt,
+                            FontId::monospace(10.5),
+                            accent,
+                        );
+
+                        // Progress bar track + fill
+                        let bar_r = Rect::from_min_max(
+                            Pos2::new(card_r.left() + 11.0, card_r.top() + 29.0),
+                            Pos2::new(card_r.right() - 11.0, card_r.top() + 34.0),
+                        );
+                        p.rect_filled(bar_r, CornerRadius::same(3), BORDER_SUBTLE);
+                        let fill_w = (bar_r.width() * st.progress.clamp(0.03, 1.0)).max(6.0);
+                        let fill_r = Rect::from_min_size(bar_r.min, Vec2::new(fill_w, bar_r.height()));
+                        p.rect_filled(fill_r, CornerRadius::same(3), accent);
+
+                        // Stage status line
+                        p.text(
+                            Pos2::new(card_r.left() + 11.0, card_r.bottom() - 8.0),
+                            Align2::LEFT_BOTTOM,
+                            &st.stage,
+                            FontId::monospace(9.5),
+                            if st.error { ACCENT_ROSE } else if st.done { ACCENT_EMERALD } else { TXT_MUTED },
+                        );
+                    }
+                }
+
+                // Bottom Toast Pill (suppressed while upload progress card is shown so they never overlap)
                 let toast_now = self.toast_msg.lock().unwrap().clone();
                 if let Some((msg, until)) = toast_now {
-                    if Instant::now() < until {
+                    if Instant::now() < until && !showing_upload {
                         ctx.request_repaint_after(Duration::from_millis(120));
                         let galley = ui.painter().layout_no_wrap(
                             msg,

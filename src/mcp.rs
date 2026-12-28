@@ -951,7 +951,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "1.2.0" }
+                    "serverInfo": { "name": "droidagent", "version": "1.2.1" }
                 }
             }),
             "tools/list" => json!({

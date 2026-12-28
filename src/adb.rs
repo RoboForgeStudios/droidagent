@@ -360,6 +360,20 @@ impl ServerSession {
         remote_dir: &str,
         scan: bool,
     ) -> Result<serde_json::Value> {
+        self.push_media_with_progress(local_path, remote_dir, scan, |_, _| {})
+    }
+
+    /// Push media with live byte-accurate progress callback `(fraction 0.0..=1.0, stage_label)`.
+    pub fn push_media_with_progress<F>(
+        &self,
+        local_path: &Path,
+        remote_dir: &str,
+        scan: bool,
+        on_progress: F,
+    ) -> Result<serde_json::Value>
+    where
+        F: Fn(f32, &str),
+    {
         if !local_path.is_file() {
             return Err(anyhow!("Local file not found: {}", local_path.display()));
         }
@@ -386,6 +400,7 @@ impl ServerSession {
         let remote_path = format!("{clean_dir}/{clean_name}");
         let meta_len = fs::metadata(local_path).map(|m| m.len()).unwrap_or(0);
 
+        on_progress(0.03, "Preparing folder...");
         let _ = Command::new(&self.adb)
             .args(["-s", &self.serial, "shell", "mkdir", "-p", clean_dir])
             .stdin(Stdio::null())
@@ -393,23 +408,53 @@ impl ServerSession {
             .stderr(Stdio::null())
             .status();
 
-        let push = Command::new(&self.adb)
+        on_progress(0.06, "Uploading to phone...");
+        let mut child = Command::new(&self.adb)
             .args(["-s", &self.serial, "push"])
             .arg(local_path)
             .arg(&remote_path)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .spawn()
             .context("failed to run adb push")?;
-        if !push.status.success() {
-            return Err(anyhow!(
-                "adb push failed: {}",
-                String::from_utf8_lossy(&push.stderr).trim()
-            ));
+
+        // Poll remote byte count while adb push streams so UI gets true 0..94% progress
+        let mut last_frac = 0.06_f32;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    let mut err_buf = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = se.read_to_string(&mut err_buf);
+                    }
+                    return Err(anyhow!("adb push failed: {}", err_buf.trim()));
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(110));
+            if meta_len > 0 {
+                if let Ok(out) = Command::new(&self.adb)
+                    .args(["-s", &self.serial, "shell", &format!("stat -c %s '{remote_path}' 2>/dev/null")])
+                    .stdin(Stdio::null())
+                    .output()
+                {
+                    let cur: u64 = String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse()
+                        .unwrap_or(0);
+                    if cur > 0 {
+                        let frac = (cur as f32 / meta_len as f32).clamp(last_frac, 0.94);
+                        last_frac = frac;
+                        on_progress(frac, "Uploading to phone...");
+                    }
+                }
+            }
         }
 
         // Touch file so gallery apps (TikTok / Instagram / Photos) list it at the very top
+        on_progress(0.96, "Scanning gallery...");
         let _ = Command::new(&self.adb)
             .args(["-s", &self.serial, "shell", &format!("touch '{remote_path}'")])
             .stdin(Stdio::null())
@@ -438,6 +483,7 @@ impl ServerSession {
             scanned = bc.map(|s| s.success()).unwrap_or(false);
         }
 
+        on_progress(1.0, "Saved to Gallery");
         Ok(serde_json::json!({
             "ok": true,
             "local_path": local_path.display().to_string(),
