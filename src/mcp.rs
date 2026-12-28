@@ -238,6 +238,33 @@ fn tools_schema() -> Value {
             }
         },
         {
+            "name": "android_set_clipboard",
+            "description": "Copy UTF-8 text (Cyrillic, multiline captions, emoji, #hashtags) straight into the Android clipboard, with optional immediate paste (KEYCODE_PASTE). Eliminates Telegram Saved Messages.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string" },
+                    "paste": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "android_send_post",
+            "description": "1-call social/media handoff: pushes a local video/image to /sdcard/DCIM/droidagent/ (so it appears first in gallery), copies caption + hashtags to the Android clipboard, and optionally launches the target app (e.g. TikTok/Instagram/YouTube).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["media_path"],
+                "properties": {
+                    "media_path": { "type": "string", "description": "Local path to video/image file (.mp4, .mov, .png, .jpg)" },
+                    "caption": { "type": "string", "default": "" },
+                    "hashtags": { "type": "string", "default": "" },
+                    "launch_package": { "type": "string", "description": "Optional app package to launch right after staging media + clipboard" },
+                    "remote_dir": { "type": "string", "default": "/sdcard/DCIM/droidagent" }
+                }
+            }
+        },
+        {
             "name": "android_push_media",
             "description": "Push a local video/image (e.g. .mp4, .png, .jpg) to the phone gallery (/sdcard/DCIM/droidagent/), refresh timestamp, and trigger Android media scanner so it appears first in TikTok/Instagram/Gallery.",
             "inputSchema": {
@@ -699,6 +726,69 @@ impl McpState {
                 let humanize = args.get("humanize").and_then(|v| v.as_bool()).unwrap_or(false);
                 rt.swipe_ex(x1, y1, x2, y2, dur, exp, false, humanize).await?
             }
+            "android_set_clipboard" => {
+                let txt = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing text"))?;
+                let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
+                rt.set_clipboard(txt, paste, false).await?
+            }
+            "android_send_post" => {
+                let media_path = args
+                    .get("media_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing media_path"))?;
+                let remote_dir = args
+                    .get("remote_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/sdcard/DCIM/droidagent")
+                    .to_string();
+                let caption = args.get("caption").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let hashtags = args.get("hashtags").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let launch_pkg = args
+                    .get("launch_package")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+
+                let local_pb = PathBuf::from(media_path);
+                let rt_c = rt.clone();
+                let push_res = tokio::task::spawn_blocking(move || {
+                    rt_c.session.push_media(&local_pb, &remote_dir, true)
+                })
+                .await??;
+
+                let full_text = match (caption.is_empty(), hashtags.is_empty()) {
+                    (false, false) => format!("{caption}\n\n{hashtags}"),
+                    (false, true) => caption.to_string(),
+                    (true, false) => hashtags.to_string(),
+                    (true, true) => String::new(),
+                };
+                let clipboard_ok = if !full_text.is_empty() {
+                    rt.set_clipboard(&full_text, false, false)
+                        .await
+                        .map(|v| v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+
+                let launched = if let Some(pkg) = launch_pkg {
+                    Some(rt.launch_app(&pkg, 2500).await?)
+                } else {
+                    None
+                };
+
+                json!({
+                    "ok": true,
+                    "media": push_res,
+                    "clipboard_copied": clipboard_ok,
+                    "clipboard_chars": full_text.chars().count(),
+                    "launched": launched
+                })
+            }
             "android_push_media" => {
                 let local = args
                     .get("path")
@@ -861,7 +951,7 @@ pub async fn run_mcp_stdio() -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "droidagent", "version": "1.1.0" }
+                    "serverInfo": { "name": "droidagent", "version": "1.2.0" }
                 }
             }),
             "tools/list" => json!({

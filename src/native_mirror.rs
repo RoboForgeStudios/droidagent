@@ -968,19 +968,48 @@ impl NativeMirrorApp {
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let w = (ui.available_width() - 72.0).max(96.0);
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let w = (ui.available_width() - 102.0).max(90.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.text_input)
                                     .desired_width(w)
-                                    .hint_text("Type text & press Enter...")
+                                    .hint_text("Type or copy to phone...")
                                     .margin(egui::Margin::symmetric(8, 5)),
                             );
                             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if sleek_pill_btn(
+                                ui,
+                                "Clip",
+                                42.0,
+                                26.0,
+                                BG_SURFACE,
+                                BORDER_MED,
+                                TXT_PRIMARY,
+                            )
+                            .on_hover_text("Copy text (UTF-8, Cyrillic, hashtags, emoji) to Android clipboard")
+                            .clicked()
+                                && !self.text_input.is_empty()
+                            {
+                                let txt = std::mem::take(&mut self.text_input);
+                                let rt = self.rt.clone();
+                                let toast = self.toast_msg.clone();
+                                let c = ctx.clone();
+                                self.tokio.spawn(async move {
+                                    let msg = match rt.set_clipboard(&txt, false, true).await {
+                                        Ok(v) if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
+                                            format!("Copied {} chars to phone clipboard", txt.chars().count())
+                                        }
+                                        Ok(_) => "Clipboard set failed".into(),
+                                        Err(e) => format!("Clipboard error: {e}"),
+                                    };
+                                    *toast.lock().unwrap() = Some((msg, Instant::now() + Duration::from_secs(2)));
+                                    c.request_repaint();
+                                });
+                            }
                             if (sleek_pill_btn(
                                 ui,
                                 "Send",
-                                48.0,
+                                46.0,
                                 26.0,
                                 BG_SURFACE,
                                 BORDER_MED,
@@ -1929,6 +1958,44 @@ impl eframe::App for NativeMirrorApp {
         let dev_w = meta.device_width.max(self.rt.session.width).max(1) as f32;
         let dev_h = meta.device_height.max(self.rt.session.height).max(1) as f32;
         let paused = self.rt.is_paused();
+
+        // Drag-and-drop local videos/images straight onto the phone window -> Gallery (/sdcard/DCIM/droidagent/)
+        let dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            for path in dropped {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let rt = self.rt.clone();
+                let toast = self.toast_msg.clone();
+                let c = ctx.clone();
+                self.show_toast(format!("Sending {name}..."));
+                self.tokio.spawn(async move {
+                    let msg = match tokio::task::spawn_blocking(move || {
+                        rt.session.push_media(&path, "/sdcard/DCIM/droidagent", true)
+                    })
+                    .await
+                    {
+                        Ok(Ok(v)) => {
+                            let mb = v.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+                            format!("Saved to Gallery: {name} ({mb:.1} MB)")
+                        }
+                        Ok(Err(e)) => format!("Push failed: {e}"),
+                        Err(e) => format!("Push task error: {e}"),
+                    };
+                    *toast.lock().unwrap() = Some((msg, Instant::now() + Duration::from_millis(2800)));
+                    c.request_repaint();
+                });
+            }
+        }
 
         // Sample FPS for sparkline every 450ms (negligible cost)
         if self.last_fps_sample.elapsed() >= Duration::from_millis(450) {

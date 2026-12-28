@@ -1,6 +1,8 @@
 package dev.droidagent;
 
+import android.content.ClipData;
 import android.os.Build;
+import android.os.IBinder;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
@@ -155,6 +157,50 @@ public final class InputEngine {
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         return inject(down, displayId, INJECT_MODE_WAIT_FOR_FINISH)
                 & inject(up, displayId, INJECT_MODE_WAIT_FOR_FINISH);
+    }
+
+    /**
+     * Set Android system clipboard text (full UTF-8, Cyrillic, newlines, emoji, #hashtags)
+     * via IClipboard binder reflection across Android API 26-37+.
+     */
+    public boolean setClipboard(String text) {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder == null) return false;
+            Class<?> stub = Class.forName("android.content.IClipboard$Stub");
+            Object svc = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            if (svc == null) return false;
+
+            ClipData clip = ClipData.newPlainText("droidagent", text != null ? text : "");
+            String pkg = "com.android.shell";
+            int userId = 0;
+            int deviceId = 0;
+
+            for (Method m : svc.getClass().getMethods()) {
+                if (!"setPrimaryClip".equals(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                try {
+                    if (pt.length == 2 && pt[0] == ClipData.class && pt[1] == String.class) {
+                        m.invoke(svc, clip, pkg);
+                        return true;
+                    } else if (pt.length == 3 && pt[0] == ClipData.class && pt[1] == String.class && pt[2] == int.class) {
+                        m.invoke(svc, clip, pkg, userId);
+                        return true;
+                    } else if (pt.length == 4 && pt[0] == ClipData.class && pt[1] == String.class && pt[2] == String.class && pt[3] == int.class) {
+                        m.invoke(svc, clip, pkg, null, userId);
+                        return true;
+                    } else if (pt.length == 5 && pt[0] == ClipData.class && pt[1] == String.class && pt[2] == String.class && pt[3] == int.class && pt[4] == int.class) {
+                        m.invoke(svc, clip, pkg, null, userId, deviceId);
+                        return true;
+                    } else if (pt.length == 6 && pt[0] == ClipData.class && pt[1] == String.class && pt[2] == String.class && pt[3] == int.class && pt[4] == int.class && pt[5] == boolean.class) {
+                        m.invoke(svc, clip, pkg, null, userId, deviceId, true);
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     public boolean text(String text, int displayId) {

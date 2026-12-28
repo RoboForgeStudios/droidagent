@@ -332,6 +332,14 @@ public final class Main {
                 sendJson(out, resp, null);
                 return;
             }
+            case "clipboard.set": {
+                String txt = JsonUtil.getStr(req, "text", "");
+                boolean ok = input.setClipboard(txt);
+                resp.put("ok", ok);
+                resp.put("len", txt.length());
+                sendJson(out, resp, null);
+                return;
+            }
             case "input.replace_text": {
                 String txt = JsonUtil.getStr(req, "text", "");
                 boolean ok = ui.replaceFocusedText(displayId, txt);

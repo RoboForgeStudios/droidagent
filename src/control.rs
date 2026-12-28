@@ -480,6 +480,26 @@ impl AgentRuntime {
         Ok(resp)
     }
 
+    /// Set Android clipboard text directly (full UTF-8, Cyrillic, newlines, emoji, #hashtags)
+    /// and optionally trigger `KEYCODE_PASTE` (279).
+    pub async fn set_clipboard(&self, text: &str, paste: bool, from_human: bool) -> Result<Value> {
+        self.guard_input(from_human)?;
+        let mut resp = self
+            .rpc("clipboard.set", json!({ "text": text }))
+            .await?;
+        if paste {
+            let _ = self.rpc("input.key", json!({ "keycode": 279 })).await;
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("pasted".into(), json!(true));
+            }
+        }
+        self.emit(
+            "clipboard",
+            json!({ "len": text.chars().count(), "pasted": paste, "source": if from_human { "human" } else { "agent" } }),
+        );
+        Ok(resp)
+    }
+
     pub async fn launch_app(&self, package: &str, wait_ready_ms: u64) -> Result<Value> {
         match self.policy.check_package(package) {
             Verdict::Deny => return Err(anyhow!("POLICY_DENIED: {package}")),
